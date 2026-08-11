@@ -638,7 +638,18 @@ function renderMonth() {
   });
 
   // Итог + сравнение с выплатами
+  const monthTotalMins = monthShifts.reduce((s,x) => s+x.totalMins, 0);
+  const monthPaidMins = monthShifts.reduce((s,x) => s+x.paidMins, 0);
+  const monthLunches = monthShifts.reduce((s,x) => s+x.lunches, 0);
+
   html += `<div class="total-bar"><span class="lbl">Начислено за месяц</span><span class="val">${monthTotal.toLocaleString('ru')} ₽</span></div>`;
+  html += `<div class="compare-box" style="margin-top:10px">
+    <div class="card-title" style="margin-bottom:8px">⏱️ Часы за месяц</div>
+    <div class="compare-row"><span class="clbl">Смен отработано</span><span class="cval yellow">${monthShifts.length}</span></div>
+    <div class="compare-row"><span class="clbl">Фактически на работе</span><span class="cval yellow">${formatMins(monthTotalMins)}</span></div>
+    <div class="compare-row"><span class="clbl">Оплачиваемых часов</span><span class="cval green">${formatMins(monthPaidMins)}</span></div>
+    <div class="compare-row"><span class="clbl">Бесплатных обедов</span><span class="cval blue">🍔 ${monthLunches}</span></div>
+  </div>`;
 
   if (monthPaydays.length) {
     const diff = totalPaid - monthTotal;
