@@ -1794,3 +1794,178 @@ html[data-theme="dark"] input[type="time"]::-webkit-calendar-picker-indicator {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ---------- responsive liquid glass refinements ---------- */
+
+/* Keep every glass surface inside the viewport and give adjacent sections breathing room. */
+.app,
+main,
+.screen,
+.layout,
+.card,
+.bottom-nav,
+.topbar {
+  min-width: 0;
+  max-width: 100%;
+}
+
+main,
+.screen.active,
+.layout {
+  display: block;
+}
+
+.layout > * + *,
+.screen > * + *,
+.screen .card + .card,
+.screen .card + .layout,
+.layout .card + .card {
+  margin-top: 5px;
+}
+
+.topbar {
+  margin-bottom: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--glass-brd);
+  border-radius: var(--radius-l);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-0) 78%, transparent),
+    color-mix(in srgb, var(--glass) 72%, transparent)
+  );
+  box-shadow: var(--shadow-soft);
+  backdrop-filter: blur(26px) saturate(160%);
+  -webkit-backdrop-filter: blur(26px) saturate(160%);
+}
+
+.card,
+.timer-bar,
+.bottom-nav {
+  overflow: hidden;
+}
+
+.profile-head,
+.row,
+.item,
+.timer-bar,
+.goal,
+.sheet-body {
+  min-width: 0;
+}
+
+.profile-head > *,
+.row > *,
+.item > *,
+.timer-bar > *,
+.goal > * {
+  min-width: 0;
+}
+
+.profile-head .main,
+.profile-head .text,
+.row .main,
+.item .main,
+.timer-name,
+.timer-clock,
+.goal-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.profile-head .sub,
+.hint,
+.row .lbl,
+.item .t1,
+.item .t2,
+.btn,
+.button,
+button {
+  overflow-wrap: anywhere;
+}
+
+.bottom-nav {
+  width: min(430px, calc(100% - 32px));
+  margin-inline: 16px;
+}
+
+.bottom-nav button {
+  min-width: 0;
+  flex: 1 1 0;
+  padding-inline: 5px;
+}
+
+.bottom-nav .fab {
+  flex: 0 0 54px;
+}
+
+@media (max-width: 619px) {
+  .app {
+    padding-inline: 12px;
+  }
+
+  .topbar {
+    padding-inline: 8px;
+  }
+
+  .hero {
+    gap: 10px;
+  }
+
+  .hero-hours {
+    padding-left: 8px;
+    gap: 6px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  .profile-head {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .profile-head .sub {
+    max-width: 100%;
+  }
+
+  .row {
+    gap: 8px;
+    padding-inline: 0;
+  }
+
+  .row.click {
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+
+  .row .lbl {
+    white-space: normal;
+  }
+
+  .row .val {
+    max-width: 48%;
+    text-align: right;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .timer-bar {
+    flex-wrap: wrap;
+  }
+
+  .timer-clock {
+    flex: 1 1 100%;
+    padding-left: 19px;
+  }
+
+  .timer-earn {
+    margin-left: auto;
+  }
+}
+
+@media (min-width: 940px) {
+  .topbar {
+    padding-inline: 12px;
+  }
+}
