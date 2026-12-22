@@ -7,13 +7,13 @@ const KEY = {
   paydays: "bk_paydays",
   plans: "bk_plans",
   adjustments: "bk_adjustments",
+  // Preserve old backup entries without exposing template tools.
   templates: "bk_templates",
   settings: "bk_settings",
   timer: "bk_timer",
-  cloud: "bk_cloud_cfg",
 };
 
-const VERSION = "2.0";
+const VERSION = "3.0";
 const MONTHS = [
   "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
   "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
@@ -32,7 +32,6 @@ const DEFAULT_SETTINGS = {
   theme: "system",
   accent: "bk",
   name: "",
-  goal: 0,
   night: { enabled: false, from: "22:00", to: "06:00", percent: 20, fromDate: "" },
 };
 
@@ -42,10 +41,8 @@ const state = {
   selDate: dayKey(new Date()),
   report: { period: "month", anchor: startOfMonth(new Date()) },
   pay: { month: monthOf(new Date()), view: "calc" },
-  quick: { template: "", dates: new Set(), mode: "plan", month: startOfMonth(new Date()) },
   undo: null,
   cloudUser: null,
-  cloudSaving: false,
 };
 
 const data = {
@@ -119,9 +116,8 @@ function money(n) {
   return v.toLocaleString("ru-RU").replace(/\u00a0/g, " ") + " ₽";
 }
 
-function moneyShort(n) {
+function moneyNum(n) {
   const v = Math.round(Number(n) || 0);
-  if (Math.abs(v) >= 100000) return Math.round(v / 1000) + "к";
   return v.toLocaleString("ru-RU").replace(/\u00a0/g, " ");
 }
 
@@ -176,10 +172,6 @@ function dateTitleFull(key) {
   return `${d.getDate()} ${MONTHS_GEN[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-function timeLabel(t) {
-  return t || "—";
-}
-
 function clamp(v, min, max) {
   return Math.min(max, Math.max(min, v));
 }
@@ -199,11 +191,13 @@ function read(key, fallback) {
   }
 }
 
+let storageError = false;
 function write(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (err) {
-    toast("Не удалось сохранить данные: хранилище переполнено");
+    storageError = true;
+    document.querySelector("#storage-warning").hidden = false;
   }
 }
 
@@ -216,7 +210,7 @@ function saveAll() {
   write(KEY.templates, data.templates);
   write(KEY.settings, data.settings);
   write(KEY.timer, data.timer);
-  cloud.schedulePush(exportPayload());
+  cloud.schedulePush(exportPayload(), () => toast("Облако недоступно. Данные сохранены в браузере"));
 }
 
 function loadAll() {
@@ -238,7 +232,7 @@ function loadAll() {
     .filter((s) => s && s.date && s.start && s.end)
     .map((s) => {
       if (!s.id) touched = true;
-      return normalizeShift({ ...s, id: s.id || uid() });
+      return normalizeShift({ ...s, id: String(s.id || uid()) });
     });
   data.plans = data.plans
     .filter((p) => p && p.date && p.start && p.end)
@@ -249,7 +243,7 @@ function loadAll() {
   data.paydays = data.paydays
     .filter((p) => p && p.date)
     .map((p) => (p.id ? p : { ...p, id: uid() }));
-  data.templates = data.templates.map((t) => (t.id ? t : { ...t, id: uid() }));
+  data.templates = data.templates.filter(Boolean).map((t) => (t.id ? t : { ...t, id: uid() }));
   if (touched || data.shifts.length) write(KEY.shifts, data.shifts);
 }
 
@@ -273,19 +267,83 @@ function exportPayload() {
   };
 }
 
+// Validate the full backup before replacing any existing record.
+function validateBackup(payload) {
+  const validDate = d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && dayKey(parseDay(d)) === d;
+  const validMonth = m => typeof m === "string" && /^\d{4}-(0[1-9]|1[012])$/.test(m);
+  const validTime = t => typeof t === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+  const numeric = v => (typeof v === "number" || typeof v === "string") && String(v).trim() !== "" && Number.isFinite(Number(v));
+  const interval = v => validDate(v.date) && validTime(v.start) && validTime(v.end) && v.start !== v.end;
+  const rules = {
+    rates: r => validDate(r.date) && numeric(r.rate) && Number(r.rate) > 0,
+    shifts: v => interval(v) && (!v.rate || numeric(v.rate)),
+    plans: interval,
+    paydays: p => validDate(p.date) && numeric(p.amount) && (!p.month || validMonth(p.month)),
+    adjustments: a => validMonth(a.month) && numeric(a.amount) && ["bonus","fine"].includes(a.type),
+    templates: t => validTime(t.start) && validTime(t.end),
+  };
+  for (const [key, valid] of Object.entries(rules)) {
+    if (!(key in payload)) continue;
+    const entries = payload[key];
+    if (!Array.isArray(entries) || entries.some(v => !v || !valid(v))) {
+      throw new Error("Проверь записи в разделе «" + key + "». Данные не изменены");
+    }
+  }
+  if (payload.timer && !interval(payload.timer)) throw new Error("Проверь время таймера");
+  const prefs = payload.settings;
+  const n = prefs?.night;
+  if ((prefs && typeof prefs !== "object") || (prefs?.name && typeof prefs.name !== "string") ||
+      (n && ((!validTime(n.from) && n.from) || (!validTime(n.to) && n.to) ||
+        (n.fromDate && !validDate(n.fromDate)) || (n.percent != null && !numeric(n.percent))))) {
+    throw new Error("Проверь настройки профиля");
+  }
+}
+
 function importPayload(payload) {
   if (!payload || typeof payload !== "object") throw new Error("Некорректный файл");
+  validateBackup(payload);
   const known = ["shifts", "rates", "paydays"].some((k) => Array.isArray(payload[k]));
   if (!known) throw new Error("В файле нет данных BK Shift");
-  if (Array.isArray(payload.shifts)) data.shifts = payload.shifts.map((s) => normalizeShift({ ...s, id: s.id || uid() }));
-  if (Array.isArray(payload.rates) && payload.rates.length) data.rates = payload.rates;
-  if (Array.isArray(payload.paydays)) data.paydays = payload.paydays.map((p) => ({ ...p, id: p.id || uid() }));
-  if (Array.isArray(payload.plans)) data.plans = payload.plans.map((p) => ({ ...p, id: p.id || uid() }));
-  if (Array.isArray(payload.adjustments)) data.adjustments = payload.adjustments.map((a) => ({ ...a, id: a.id || uid() }));
-  if (Array.isArray(payload.templates)) data.templates = payload.templates.map((t) => ({ ...t, id: t.id || uid() }));
   if (payload.settings && typeof payload.settings === "object") {
     data.settings = { ...DEFAULT_SETTINGS, ...payload.settings };
     data.settings.night = { ...DEFAULT_SETTINGS.night, ...(payload.settings.night || {}) };
+  }
+  if (Array.isArray(payload.rates)) {
+    const validRates = payload.rates
+      .filter((r) => r && r.date && Number(r.rate) > 0)
+      .map((r) => ({ date: String(r.date), rate: Number(r.rate) }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (validRates.length) data.rates = validRates;
+  }
+  if (Array.isArray(payload.shifts)) {
+    data.shifts = payload.shifts
+      .filter((s) => s && s.date && s.start && s.end)
+      .map((s) => normalizeShift({ ...s, id: String(s.id || uid()) }));
+    sortShifts();
+  }
+  if (Array.isArray(payload.paydays)) {
+    data.paydays = payload.paydays
+      .filter((p) => p && p.date && p.amount != null)
+      .map((p) => ({ ...p, id: String(p.id || uid()) }));
+  }
+  if (Array.isArray(payload.plans)) {
+    data.plans = payload.plans
+      .filter((p) => p && p.date && p.start && p.end)
+      .map((p) => ({ ...p, id: String(p.id || uid()) }));
+  }
+  if (Array.isArray(payload.adjustments)) {
+    data.adjustments = payload.adjustments
+      .filter((a) => a && a.month && a.amount != null)
+      .map((a) => ({ ...a, id: String(a.id || uid()) }));
+  }
+  if (Array.isArray(payload.templates)) {
+    data.templates = payload.templates
+      .filter((t) => t && t.start && t.end)
+      .map((t) => ({ ...t, id: t.id || uid() }));
+  }
+  if ("timer" in payload) {
+    const t = payload.timer;
+    data.timer = t && t.date && t.start && t.end ? t : null;
   }
   applyTheme();
   saveAll();
@@ -324,7 +382,7 @@ function lunchRule(totalMins) {
 
 function nightMinutesOf(dateKeyValue, totalMins, start) {
   const night = data.settings.night;
-  if (!night || !night.enabled || !night.from || !night.to) return 0;
+  if (!night || !night.enabled || !night.from || !night.to || night.from === night.to) return 0;
   if (night.fromDate && String(dateKeyValue) < String(night.fromDate)) return 0;
   const [sh, sm] = String(start).split(":").map(Number);
   const base = parseDay(dateKeyValue);
@@ -460,8 +518,9 @@ function sortShifts() {
 /* ------------------------------------------------------------------ */
 
 const ICON = {
+  watch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 0v3M5.5 8L4 6.5m14.5 1.5L20 6.5M12 14l3.2-4"/></svg>',
+  coffee: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v6q0 5-5 5H9q-5 0-5-5ZM17 10h1.5a3 3 0 0 1 0 6H17M7 3v2m4-2v2m4-2v2"/></svg>',
   calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.2" y="5" width="17.6" height="16" rx="4"/><path d="M8 3v4M16 3v4M3.5 10h17"/></svg>',
-  chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V12M12 20V5M19 20v-5"/></svg>',
   wallet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="6" width="18.4" height="13" rx="4"/><path d="M16 12.5h3.2"/><path d="M6 6V5.2A2.2 2.2 0 0 1 8.2 3h7"/></svg>',
   user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.4" r="3.9"/><path d="M4.6 20.2c1.4-3.5 4.1-5.2 7.4-5.2s6 1.7 7.4 5.2"/></svg>',
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
@@ -475,20 +534,16 @@ const ICON = {
   gift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="9" width="16.8" height="11" rx="2.4"/><path d="M2.8 9h18.4v3H2.8zM12 9v11"/><path d="M12 9S10.8 4.4 8.4 4.4A2.2 2.2 0 0 0 8.4 9M12 9s1.2-4.6 3.6-4.6A2.2 2.2 0 0 1 15.6 9"/></svg>',
   minus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="8.6"/><path d="M8 12h8"/></svg>',
   utensils: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3v7a2.2 2.2 0 0 0 4.4 0V3M9.2 12.2V21"/><path d="M16.6 3c-1.4 1.6-2 3.5-2 5.6 0 1.8.8 2.8 2 2.8s2-1 2-2.8c0-2.1-.6-4-2-5.6ZM16.6 11.4V21"/></svg>',
-  flame: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21c3.6 0 6.2-2.4 6.2-5.8 0-4.6-4.2-6.2-3.4-11.2-3.1 1-5.2 3.9-5.2 6.6 0 1.4-.5 2-1.3 2-1 0-1.6-.8-1.8-1.8-1 1.4-1.5 2.8-1.5 4.4C5 18.6 8.4 21 12 21Z"/></svg>',
   check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.6 9.4 17.5 19.6 6.6"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11M7.5 10.2 12 14.7l4.5-4.5M4.5 19.5h15"/></svg>',
   upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5v-11M7.5 13.8 12 9.3l4.5 4.5M4.5 4.5h15"/></svg>',
   cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7.2 18.5h9.6a3.7 3.7 0 0 0 .4-7.4 5.2 5.2 0 0 0-9.9-1.4 3.9 3.9 0 0 0-.1 8.8Z"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.4v13.2L18.6 12 8 5.4Z"/></svg>',
   stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>',
-  template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M4 10h16M10 10v10"/></svg>',
-  target: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4"/><circle cx="12" cy="12" r="4.4"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/></svg>',
   moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.6 8.6 0 1 0 10.4 10.4Z"/></svg>',
   sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.8v2.1M12 19.1v2.1M2.8 12h2.1M19.1 12h2.1M5.5 5.5l1.5 1.5M17 17l1.5 1.5M18.5 5.5 17 7M7 17l-1.5 1.5"/></svg>',
   monitor: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2.6"/><path d="M9 20h6M12 17v3"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.2c2.8-1 5.5-.7 7.5 1.2 2-1.9 4.7-2.2 7.5-1.2v13c-2.8-1-5.5-.7-7.5 1.2-2-1.9-4.7-2.2-7.5-1.2v-13Z"/><path d="M12 6.4v13"/></svg>',
-  burger: '<svg class="burger" viewBox="0 0 64 58" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M26 9.5 30 4.5l3.4 3 3.6-3 3.6 3L44 4.5"/><path d="M21 15.5c2 0 3 .8 4 0 1.3-1 2.7-1 4 0 1.3 1 2.7 1 4 0 1.3-1 2.7-1 4 0 1.3 1 2.7 1 4 0"/><path d="M13.5 26.5C13.5 19.5 21.5 16 32 16s18.5 3.5 18.5 10.5"/><path d="M11.5 30.5h41"/><path d="M14 34.5c0 2.4 1.6 3.6 4 3.6h28c2.4 0 4-1.2 4-3.6"/><path d="M15 42h34c0 4.6-3 7.5-8 7.5H23c-5 0-8-2.9-8-7.5Z"/></svg>',
 };
 
 /* ------------------------------------------------------------------ */
@@ -505,7 +560,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.dataset.accent = data.settings.accent || "bk";
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", dark ? "#120d0b" : "#f8f1ea");
+  if (meta) meta.setAttribute("content", dark ? "#171719" : "#f6f5f2");
 }
 
 let toastTimer = null;
@@ -539,6 +594,8 @@ function renderAll() {
 function renderNav() {
   document.querySelectorAll("[data-nav]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.nav === state.screen);
+    if (btn.dataset.nav === state.screen) btn.setAttribute("aria-current","page");
+    else btn.removeAttribute("aria-current");
   });
   document.querySelectorAll(".screen").forEach((s) => {
     s.classList.toggle("active", s.id === "screen-" + state.screen);
@@ -547,167 +604,171 @@ function renderNav() {
 
 function go(screen) {
   state.screen = screen;
-  if (history.replaceState && ["shifts", "report", "pay", "profile"].includes(screen)) {
+  if (location.protocol !== "file:" && history.replaceState && ["shifts", "report", "pay", "profile"].includes(screen)) {
     history.replaceState(null, "", "#" + screen);
   }
   renderNav();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+
+function amount(value) {
+  const num = moneyNum(value);
+  return `<div class="hero-sum${num.length > 7 ? " long" : ""}">${num}<span class="unit">₽</span></div>`;
+}
+
+function periodHeader(title, action, today = false) {
+  return `<div class="period"><h2>${title}</h2>
+    ${today ? '<button class="today-btn" data-action="today">Сегодня</button>' : ""}
+    <button class="arrow" data-action="${action}" data-dir="-1" aria-label="Предыдущий период">${ICON.left}</button>
+    <button class="arrow" data-action="${action}" data-dir="1" aria-label="Следующий период">${ICON.right}</button>
+  </div>`;
 }
 
 function renderShifts() {
   const root = $("#screen-shifts");
   if (!root) return;
-  const mk = monthOf(state.month);
-  const stats = monthStats(mk);
-  const goal = Number(data.settings.goal) || 0;
-  const progress = goal > 0 ? clamp(stats.pay / goal, 0, 1) : 0;
-  const done = goal > 0 && stats.pay >= goal;
-  const rest = Math.max(0, goal - stats.pay);
-  const restHours = currentRate() > 0 ? rest / currentRate() : 0;
-  const planCount = plansOfMonth(mk).length;
-
-  const heroHtml = '<div class="hero">' +
-    '<div class="hero-main">' +
-    '<div class="hero-label">Заработано за месяц</div>' +
-    '<div class="hero-sum">' + moneyShort(stats.pay) + '<span class="unit">₽</span></div>' +
-    '</div>' +
-    '<div class="hero-hours">' + ICON.clock + '<span>' + String(Math.round(stats.paidMins / 6) / 10).replace(".", ",") + '<span class="unit">ч</span></span></div>' +
-    '</div>';
-
-  const monthRows = '<div class="rows">' +
-    '<div class="row"><span class="ico">' + ICON.calendar + '</span><span class="lbl">Смены</span><span class="val">' + stats.count + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.clock + '</span><span class="lbl">Часы</span><span class="val">' + hoursShort(stats.paidMins) + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.flame + '</span><span class="lbl">Прошлая смена</span><span class="val">' + (stats.lastPay ? money(stats.lastPay) : "—") + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.utensils + '</span><span class="lbl">Обеды за месяц</span><span class="val">' + stats.lunches + '</span></div>' +
-    '</div>' +
-    (planCount ? '<div class="row"><span class="ico">' + ICON.template + '</span><span class="lbl">Запланировано</span><span class="val">' + money(stats.planned) + '</span></div>' : "");
-
-  const goalHtml = goal > 0
-    ? '<div class="goal"><span class="' + (done ? "burger done" : "burger") + '">' + ICON.burger + '</span>' +
-      '<div class="goal-text">' +
-      '<div class="goal-title">' + (done ? "Цель достигнута" : "До цели " + money(rest)) + '</div>' +
-      '<div class="goal-sub">' + (done ? "Готово " + Math.round(progress * 100) + "%" : "≈ " + Math.round(restHours) + " ч по текущей ставке") + '</div>' +
-      '<div class="bar"><i style="width:' + Math.round(progress * 100) + '%"></i></div>' +
-      '</div></div>'
-    : '<div class="goal"><span class="burger">' + ICON.burger + '</span>' +
-      '<div class="goal-text"><div class="goal-title">Цель на месяц</div>' +
-      '<div class="goal-sub">Задай сумму, и появится прогресс</div></div>' +
-      '<button class="btn sm ghost" data-action="goal-sheet">Задать</button></div>';
-
-  root.innerHTML = '<div class="layout">' +
-    '<div>' + heroHtml +
-    '<div class="timer-slot" id="timer-slot">' + timerBarHtml() + '</div>' +
-    '<div class="card">' +
-    '<div class="month-head">' +
-    '<button class="nav-arrow" data-action="month" data-dir="-1" aria-label="Предыдущий месяц">' + ICON.left + '</button>' +
-    '<div class="month-title">' + monthTitle(mk) + '</div>' +
-    '<button class="nav-arrow" data-action="month" data-dir="1" aria-label="Следующий месяц">' + ICON.right + '</button>' +
-    '</div>' +
-    '<div class="weekdays">' + WEEKDAYS.map((d) => '<span>' + d + '</span>').join("") + '</div>' +
-    calendarHtml(state.month) +
-    '<div class="cal-legend"><span><i style="background:var(--accent)"></i>отработано</span>' +
-    '<span><i style="border:1px dashed var(--accent);background:transparent"></i>план</span>' +
-    '<span>нажми на дату, чтобы добавить или изменить смену</span></div>' +
-    '</div>' +
-    (stats.count === 0 && planCount === 0 ? emptyHintHtml() : "") +
-    '</div>' +
-    '<div class="side">' +
-    '<div class="card"><h3 class="card-title">Итоги месяца</h3>' + monthRows + goalHtml + '</div>' +
-    '<div class="card" id="day-card">' + dayCardHtml(state.selDate) + '</div>' +
-    '</div></div>';
-
+  const month = monthOf(state.month);
+  const st = monthStats(month);
+  const date = state.selDate;
+  const weekDay = WEEKDAYS_FULL[parseDay(date).getDay()];
+  const shifts = st.count + " " + plural(st.count,"смена","смены","смен");
+  const lunches = st.lunches + " " + plural(st.lunches,"обед","обеда","обедов");
+  root.innerHTML = `
+    <section class="earning">
+      <div class="hero-label">Заработано за месяц</div>
+      ${amount(st.pay)}
+      <div class="metrics">
+        <span>${ICON.calendar}${shifts}</span>
+        <span>${ICON.clock}${hours(st.paidMins)}</span>
+        <span>${ICON.utensils}${lunches}</span>
+      </div>
+    </section>
+    <div class="workspace">
+      <section class="card calendar">
+        ${periodHeader(monthTitle(month), "month", true)}
+        <div class="week">${WEEKDAYS.map(x=>`<div>${x}</div>`).join("")}</div>
+        ${calendarHtml(state.month)}
+        ${st.count || st.planned ? `<div class="legend">
+          <span>Прошлая смена <b>${st.count?money(st.lastPay):"—"}</b></span>
+          <span>По плану <b>${st.planned?money(st.planned):"—"}</b></span>
+        </div>` : ""}
+      </section>
+      <div id="timer-slot"></div>
+      <section class="card day-panel">
+        <div class="date-heading"><h2>${dateTitle(date)}</h2><span>${weekDay}</span></div>
+        ${dayContent(date)}
+      </section>
+    </div>`;
   renderTimerBar();
 }
 
-function emptyHintHtml() {
-  return '<div class="card" style="margin-top:14px;text-align:center">' +
-    '<div style="font-size:15px;font-weight:700;margin-bottom:4px">Пока пусто</div>' +
-    '<div class="hint" style="max-width:340px;margin:0 auto 12px">Нажми на любую дату в календаре или добавь смену кнопкой ниже. Ставка по умолчанию — 240 ₽/ч, её можно поменять в профиле.</div>' +
-    '<button class="btn primary" data-action="add-shift" data-date="' + dayKey(new Date()) + '">' + ICON.plus + ' Добавить смену</button>' +
-    '</div>';
-}
-
 function calendarHtml(monthDate) {
-  const first = new Date(monthDate.getFullYear(), monthDate.getMonth(), 1);
-  const daysInMonth = new Date(monthDate.getFullYear(), monthDate.getMonth() + 1, 0).getDate();
-  const shift = (first.getDay() + 6) % 7;
+  const first = startOfWeek(startOfMonth(monthDate));
+  const end = addMonths(monthDate, 1);
+  const days = Math.round((end-first)/86400000);
   const today = dayKey(new Date());
-  const cells = [];
-  for (let i = 0; i < shift; i += 1) cells.push('<div class="cal-cell empty"></div>');
-  for (let d = 1; d <= daysInMonth; d += 1) {
-    const date = new Date(monthDate.getFullYear(), monthDate.getMonth(), d);
+  let html = "";
+  for(let i=0; i<Math.ceil(days/7)*7; i++) {
+    const date = addDays(first,i);
     const key = dayKey(date);
-    const list = shiftsOn(key);
+    const out = date.getMonth() !== monthDate.getMonth();
+    const st = shiftTotals(shiftsOn(key));
     const plans = plansOn(key);
-    const pay = list.reduce((s, x) => s + (Number(x.pay) || 0), 0);
-    const mins = list.reduce((s, x) => s + (Number(x.paidMins) || 0), 0);
-    const planPaid = plans.reduce((s, p) => s + calcShift(p.start, p.end, rateFor(p.date), p.date).paidMins, 0);
-    const cls = ["cal-cell"];
-    if (list.length) cls.push("has");
-    if (key === today) cls.push("today");
-    if (key === state.selDate) cls.push("selected");
-    if (!list.length && plans.length) cls.push("planned");
-    let sub = "";
-    if (list.length) {
-      sub = '<div class="h">' + hoursTick(mins) + '</div><div class="p">' + moneyShort(pay) + ' ₽</div>';
-    } else if (plans.length) {
-      sub = '<div class="h">' + hoursTick(planPaid) + '</div><div class="p">план</div>';
-    }
-    cells.push('<button class="' + cls.join(" ") + '" data-action="day" data-date="' + key + '" aria-label="' + dateTitleFull(key) + '">' +
-      (list.length ? '<i class="badge"></i>' : "") + '<span class="d">' + d + '</span>' + sub + '</button>');
+    const classes = ["cal-cell", st.count && "has", plans.length && "planned", out && "out",
+      key === today && "today", key === state.selDate && "selected"].filter(Boolean).join(" ");
+    const paid = st.count ? st.paidMins : plans.reduce((sum,p)=>sum+calcShift(p.start,p.end,rateFor(key),key).paidMins,0);
+    const detail = st.count ? money(st.pay) : "План";
+    const info = st.count || plans.length;
+    const label = dateTitleFull(key) + (info ? `, ${hours(paid)}, ${detail}` : "");
+    html += `<button class="${classes}" data-action="day" data-date="${key}" aria-label="${label}" aria-pressed="${key===state.selDate}" ${key===today?'aria-current="date"':""}>
+      <span class="d">${date.getDate()}</span>
+      ${info ? `<span class="cal-time">${hoursTick(paid)}</span><span class="cal-sum${detail.length > 7?" wide":""}">${detail}</span>` : ""}
+    </button>`;
   }
-  return '<div class="cal" id="cal">' + cells.join("") + '</div>';
+  return `<div class="cal" id="cal">${html}</div>`;
 }
 
-function dayCardHtml(key) {
+function shiftLine(s, history = false) {
+  const time = `${s.start} – ${s.end}`;
+  return `<button class="item" data-action="edit-shift" data-id="${esc(s.id)}">
+    <span class="main"><b>${history ? dateTitleFull(s.date) : time}</b>
+    <small>${history ? time + " · " : ""}${hours(s.paidMins)} · ${history ? (s.nightMins ? "ночью " + hours(s.nightMins) : "перерыв " + s.deductMins + " мин") : s.rate + " ₽/ч"}</small></span>
+    <strong>${money(s.pay)}</strong>${ICON.right}</button>`;
+}
+
+function dayContent(key) {
   const list = shiftsOn(key);
   const plans = plansOn(key);
-  const d = parseDay(key);
-  const isToday = key === dayKey(new Date());
-  const totalPay = list.reduce((s, x) => s + (Number(x.pay) || 0), 0);
-  let html = '<div class="day-head">' +
-    '<span class="big">' + dateTitle(key) + '</span>' +
-    '<span class="pill neutral">' + WEEKDAYS[(d.getDay() + 6) % 7] + (isToday ? " · сегодня" : "") + '</span>' +
-    '<button class="icon-btn" style="margin-left:auto;width:32px;height:32px" data-action="add-shift" data-date="' + key + '" aria-label="Добавить смену">' + ICON.plus + '</button>' +
-    '</div>';
-  html += list.map((s) =>
-    '<button class="shift-line" data-action="edit-shift" data-id="' + s.id + '">' +
-    '<div><div class="time">' + timeLabel(s.start) + ' — ' + timeLabel(s.end) + '</div>' +
-    '<div class="meta">' + hoursShort(s.paidMins) + ' · обед ' + s.deductMins + ' мин · ' + s.rate + ' ₽/ч</div></div>' +
-    '<div class="pay">' + money(s.pay) + '</div></button>').join("");
-  html += plans.map((p) =>
-    '<div class="shift-line plan"><div><div class="time">' + timeLabel(p.start) + ' — ' + timeLabel(p.end) + ' <span class="pill">план</span></div>' +
-    '<div class="meta">' + (p.name ? esc(p.name) : "Запланированная смена") + '</div></div>' +
-    '<button class="btn sm" data-action="start-plan" data-id="' + p.id + '">' + ICON.play + ' Начать</button></div>').join("");
-  if (!list.length && !plans.length) html += '<div class="empty">Смен нет. Нажми + или кнопку ниже.</div>';
-  html += '<div class="btn-row" style="margin-top:12px">' +
-    '<button class="btn primary" style="flex:1" data-action="add-shift" data-date="' + key + '">' + ICON.plus + ' Добавить смену</button>' +
-    (list.length ? '<button class="btn" data-action="day-total" data-date="' + key + '" title="Итого за день">' + money(totalPay) + '</button>' : "") +
-    '</div>';
-  return html;
+  const active = data.timer?.date === key && !plans.some(p => p.id === data.timer.planId) ? data.timer : null;
+  const empty = !list.length && !plans.length && !active;
+  return `${empty ? `<div class="day-off">${cup()}<p>Смен нет</p></div>` :
+    `<div class="list">${active ? `<button class="item" data-action="timer-sheet"><span class="main"><b>${active.start} – ${active.end}</b><small>Таймер смены</small></span>${ICON.watch}</button>` : ""}${list.map(s=>shiftLine(s)).join("")}
+    ${plans.map(p=>`<div class="item">
+      <span class="main"><b>${p.start} – ${p.end}</b><small>План${p.name ? " · "+esc(p.name):""}</small></span>
+      ${data.timer?.planId===p.id ? `<button class="btn sm" data-action="timer-sheet">Таймер</button>` :
+        `<button class="btn sm" data-action="start-plan" data-id="${esc(p.id)}">${timerEndDate(p)<=new Date() ? "Учесть" : ICON.play+"Начать"}</button>
+        ${removeButton("del-plan",p.id,"план")}`}</div>`).join("")}
+    ${list.length ? row("Итого за день",money(shiftTotals(list).pay)):""}</div>`}
+    <div class="day-actions">
+      <button class="btn primary" data-action="add-shift" data-date="${key}">${ICON.plus}Добавить смену</button>
+      <button class="btn" data-action="plan-sheet" data-date="${key}">${ICON.calendar}Запланировать</button>
+    </div>`;
 }
+
+function cup() {
+  return `<svg class="cup" viewBox="0 0 124 90" fill="none" aria-hidden="true">
+  <ellipse cx="62" cy="82" rx="35" ry="3" fill="currentColor" opacity=".12"/>
+  <g transform="rotate(10 62 45)">
+  <path d="M37 24h50l-5 51q0 6-6 6H49q-6 0-6-6Z" fill="#ffead2"/>
+  <path d="M77 26h10l-5 50q0 5-6 5H65q9-9 12-55" fill="#f3c79f"/>
+  <path d="M39 41q17-4 30 3t16 3l-2 17q-13-1-21-5t-20-2Z" fill="#ff7738"/>
+  <path d="M41 54q13-3 20 2t22 5l-.6 7q-13 0-24-5t-17-2Z" fill="#e84c20"/>
+  <path d="M35 21q0-4 4-4l2-5q1-3 5-3h32q4 0 5 3l2 5q4 0 4 4v5H35Z" fill="#ad4321"/>
+  <rect x="34" y="18" width="56" height="8" rx="3" fill="#f66b32"/>
+  <path d="M42 13h28" stroke="#dc6231" stroke-width="2.5" stroke-linecap="round"/>
+  </g><g stroke="#fa9953" stroke-width="2.6" stroke-linecap="round"><path d="M26 16v12m-6-6h12m66 23v10m-5-5h10M15 42l4 4m82-22-4 4"/></g>
+  </svg>`;
+}
+
+
+function timerStartDate(t) {
+  const base = parseDay(t.date);
+  const [sh, sm] = String(t.start).split(":").map(Number);
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate(), sh || 0, sm || 0, 0, 0);
+}
+
+function timerProgress(t, now = new Date()) {
+  const rate = Number(t.rate) || rateFor(t.date);
+  const expected = calcShift(t.start, t.end, rate, t.date);
+  const startAt = timerStartDate(t);
+  const totalMins = expected.totalMins;
+  const diffMins = Math.floor((now.getTime() - startAt.getTime()) / 60000);
+  const notStarted = diffMins < 0;
+  const elapsed = notStarted ? 0 : Math.min(totalMins, diffMins);
+  let earned = 0;
+  if (!notStarted && elapsed > 0) {
+    const endTime = elapsed >= totalMins ? t.end : minutesToTime(t.start, elapsed);
+    earned = calcShift(t.start, endTime, rate, t.date).pay;
+  }
+  const pct = totalMins > 0 ? Math.round((elapsed / totalMins) * 100) : 0;
+  return { rate, expected, totalMins, elapsed, notStarted, earned, pct };
+}
+
 
 function timerBarHtml() {
   const t = data.timer;
-  if (!t) {
-    return '<button class="timer-bar" data-action="timer-new">' +
-      '<span class="timer-dot" style="background:var(--ink-3);box-shadow:none;animation:none"></span>' +
-      '<span class="timer-name">Смена сейчас</span>' +
-      '<span class="timer-clock">запустить таймер</span>' +
-      '<span class="timer-earn">' + ICON.play + '</span></button>';
-  }
-  const rate = rateFor(t.date);
-  const expected = calcShift(t.start, t.end, rate, t.date).pay;
-  const now = new Date();
-  const nowTime = pad(now.getHours()) + ":" + pad(now.getMinutes());
-  const elapsed = Math.max(0, Math.min(durationMins(t.start, t.end), durationMins(t.start, nowTime)));
-  const earned = calcShift(t.start, nowTime, rate, t.date).pay;
-  return '<button class="timer-bar" data-action="timer-sheet">' +
-    '<span class="timer-dot"></span>' +
-    '<span><span class="timer-name" style="display:block">Смена идёт</span>' +
-    '<span class="timer-clock" id="timer-clock">' + hoursShort(elapsed) + ' · до ' + t.end + '</span></span>' +
-    '<span class="timer-earn">' + money(earned) + '<br><span>из ' + money(expected) + '</span></span></button>';
+  const p = t && timerProgress(t);
+  const title = !t ? "Таймер смены" : (p.notStarted ? "Ожидает начала" : "Смена идёт");
+  const subtitle = !t ? "Начать смену" : (p.notStarted ? dateTitle(t.date)+" в "+t.start : hoursShort(p.elapsed)+" · до "+t.end);
+  return `<button class="timer-bar card" data-action="${t?"timer-sheet":"timer-new"}">
+    <span class="watch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round">
+      <circle cx="12" cy="14" r="8.1"/><path d="M10 2h4m-2 0v3M5.5 8L4 6.5m14.5 1.5L20 6.5M12 14l3.2-4"/></svg></span>
+    <span class="main"><b id="timer-name">${title}</b><small id="timer-clock">${subtitle}</small></span>
+    ${t?`<span class="timer-earn">${money(p.earned)}<small>из ${money(p.expected.pay)}</small></span>`:`<span class="play">${ICON.play}</span>`}
+  </button>`;
 }
+
 
 function renderTimerBar() {
   const slot = $("#timer-slot");
@@ -715,68 +776,7 @@ function renderTimerBar() {
 }
 
 /* ------------------------------------------------------------------ */
-/* charts                                                            */
-/* ------------------------------------------------------------------ */
-
-function cumulativeChart(values, labels) {
-  const w = 360;
-  const h = 152;
-  const padL = 8;
-  const padR = 8;
-  const padT = 12;
-  const padB = 20;
-  const n = Math.max(values.length, 1);
-  const max = Math.max(1, ...values);
-  const stepX = n > 1 ? (w - padL - padR) / (n - 1) : 0;
-  const pts = values.map((v, i) => [
-    padL + i * stepX,
-    h - padB - (v / max) * (h - padT - padB),
-  ]);
-  const line = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
-  const area = line + " L " + pts[pts.length - 1][0].toFixed(1) + " " + (h - padB) + " L " + pts[0][0].toFixed(1) + " " + (h - padB) + " Z";
-  const grid = [0, 0.5, 1].map((k) => {
-    const y = h - padB - k * (h - padT - padB);
-    return '<line class="gl" x1="' + padL + '" x2="' + (w - padR) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke-dasharray="2 4" />';
-  }).join("");
-  const xLabels = labels.length
-    ? '<text class="lbl" x="' + padL + '" y="' + (h - 5) + '">' + esc(labels[0]) + '</text>' +
-      '<text class="lbl" x="' + (w - padR) + '" y="' + (h - 5) + '" text-anchor="end">' + esc(labels[labels.length - 1]) + '</text>'
-    : "";
-  return '<svg class="chart" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none">' +
-    '<defs><linearGradient id="area" x1="0" y1="0" x2="0" y2="1">' +
-    '<stop offset="0" stop-color="var(--accent)" stop-opacity=".34"/>' +
-    '<stop offset="1" stop-color="var(--accent)" stop-opacity="0"/>' +
-    '</linearGradient></defs>' + grid +
-    '<path d="' + area + '" fill="url(#area)"/>' +
-    '<path class="ln" d="' + line + '"/>' +
-    '<circle class="dot" cx="' + pts[pts.length - 1][0].toFixed(1) + '" cy="' + pts[pts.length - 1][1].toFixed(1) + '" r="3.4"/>' +
-    xLabels + '</svg>';
-}
-
-function barsChart(values, labels, alt) {
-  const w = 360;
-  const h = 150;
-  const padT = 14;
-  const padB = 22;
-  const max = Math.max(1, ...values);
-  const slot = (w - 8) / values.length;
-  const bw = Math.min(18, slot * 0.56);
-  const bars = values.map((v, i) => {
-    const bh = Math.max(v > 0 ? 3 : 0, (v / max) * (h - padT - padB));
-    const x = 4 + i * slot + (slot - bw) / 2;
-    const y = h - padB - bh;
-    return '<rect class="bar' + (alt ? " alt" : "") + '" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) +
-      '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="4"/>' +
-      '<text class="lbl" x="' + (x + bw / 2).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="middle">' + esc(labels[i] || "") + '</text>';
-  }).join("");
-  return '<svg class="chart" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none">' +
-    '<line class="gl" x1="4" x2="' + (w - 4) + '" y1="' + (h - padB) + '" y2="' + (h - padB) + '"/>' + bars + '</svg>';
-}
-
-/* ------------------------------------------------------------------ */
-/* render: report                                                    */
-/* ------------------------------------------------------------------ */
-
+/* report periods */
 function reportRange() {
   const r = state.report;
   const anchor = r.anchor instanceof Date ? r.anchor : startOfMonth(new Date());
@@ -791,7 +791,9 @@ function reportRange() {
   if (r.period === "all") {
     const list = [...data.shifts].sort((a, b) => a.date.localeCompare(b.date));
     const start = list.length ? parseDay(list[0].date) : new Date(2020, 0, 1);
-    return { start, end: addDays(new Date(), 1) };
+    const tomorrow = addDays(new Date(), 1);
+    const lastEnd = list.length ? addDays(parseDay(list[list.length - 1].date), 1) : tomorrow;
+    return { start, end: lastEnd > tomorrow ? lastEnd : tomorrow };
   }
   const start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
   return { start, end: new Date(anchor.getFullYear(), anchor.getMonth() + 1, 1) };
@@ -815,308 +817,157 @@ function rangeLabel(start, end) {
   return monthTitle(monthOf(start));
 }
 
-function previousRange() {
-  const r = state.report;
-  const anchor = r.anchor instanceof Date ? r.anchor : new Date();
-  if (r.period === "week") return { start: addDays(anchor, -7), end: anchor };
-  if (r.period === "year") return { start: new Date(anchor.getFullYear() - 1, 0, 1), end: new Date(anchor.getFullYear(), 0, 1) };
-  if (r.period === "all") return null;
-  return { start: addMonths(anchor, -1), end: anchor };
+
+function row(label,value,icon="") {
+  return `<div class="row">${icon}<span class="lbl">${label}</span><b class="val">${value}</b></div>`;
+}
+function removeButton(action,id,title) {
+  return `<button class="trash" aria-label="Удалить ${title}" data-action="${action}" data-id="${esc(id)}">${ICON.trash}</button>`;
+}
+
+function sectionHeader(title,action,options,active,attr) {
+  return `<div class="section-header"><h1>${title}</h1>
+    <div class="seg">${options.map(([key,label])=>`<button data-action="${action}" data-${attr}="${key}" aria-pressed="${key===active}" class="${key===active?"active":""}">${label}</button>`).join("")}</div></div>`;
 }
 
 function renderReport() {
-  const root = $("#screen-report");
-  if (!root) return;
-  const { start, end } = reportRange();
-  const list = rangeShifts(start, end);
-  const totals = shiftTotals(list);
-  const prev = previousRange();
-  const prevList = prev ? rangeShifts(prev.start, prev.end) : [];
-  const prevTotals = shiftTotals(prevList);
-
-  let chartTitle = "Накопление заработка";
-  let chartHtml = "";
-  if (state.report.period === "week" || state.report.period === "month") {
-    const days = [];
-    const labels = [];
-    let acc = 0;
-    for (let d = new Date(start); d < end; d = addDays(d, 1)) {
-      const key = dayKey(d);
-      const dayPay = data.shifts.filter((s) => s.date === key).reduce((sum, s) => sum + Number(s.pay || 0), 0);
-      acc += dayPay;
-      days.push(acc);
-      labels.push(String(d.getDate()));
-    }
-    chartHtml = cumulativeChart(days, labels);
-  } else {
-    chartTitle = "Доход по месяцам";
-    const year = (state.report.period === "year") ? start.getFullYear() : new Date().getFullYear();
-    const values = MONTHS.map((_, i) => {
-      const mk = year + "-" + pad(i + 1);
-      return shiftsOfMonth(mk).reduce((sum, s) => sum + Number(s.pay || 0), 0);
-    });
-    chartHtml = barsChart(values, MONTHS.map((m) => m[0]), false);
-  }
-
-  const yearBars = (() => {
-    const year = new Date().getFullYear();
-    const income = MONTHS.map((_, i) => shiftsOfMonth(year + "-" + pad(i + 1)).reduce((s, x) => s + Number(x.pay || 0), 0));
-    const hrs = MONTHS.map((_, i) => shiftsOfMonth(year + "-" + pad(i + 1)).reduce((s, x) => s + Number(x.paidMins || 0), 0) / 60);
-    return '<div class="card"><h3 class="card-title">' + ICON.chart + ' Доход по месяцам · ' + year + '</h3>' +
-      barsChart(income, MONTHS.map((m) => m[0]), false) +
-      '<h3 class="card-title" style="margin-top:16px">Часы по месяцам · ' + year + '</h3>' +
-      barsChart(hrs.map((v) => Math.round(v)), MONTHS.map((m) => m[0]), true) + '</div>';
-  })();
-
-  const cmp = prev
-    ? '<div class="card"><h3 class="card-title">Сравнение с прошлым периодом</h3>' +
-      '<table class="cmp"><thead><tr><th></th><th>Сейчас</th><th>Было</th></tr></thead><tbody>' +
-      [["Заработок", money(totals.pay), money(prevTotals.pay)],
-       ["Часы", hoursShort(totals.paidMins), hoursShort(prevTotals.paidMins)],
-       ["Смены", totals.count, prevTotals.count],
-       ["Обеды", totals.lunches, prevTotals.lunches]].map((r) =>
-        '<tr><td>' + r[0] + '</td><td>' + r[1] + '</td><td class="dim">' + r[2] + '</td></tr>').join("") +
-      '</tbody></table></div>'
-    : "";
-
-  const history = [...list].reverse().slice(0, 40).map((s) => {
-    const d = parseDay(s.date);
-    return '<button class="item" data-action="edit-shift" data-id="' + s.id + '" style="width:100%;text-align:left">' +
-      '<div class="main"><div class="t1">' + d.getDate() + " " + MONTHS_GEN[d.getMonth()] + ' · ' + timeLabel(s.start) + '—' + timeLabel(s.end) + '</div>' +
-      '<div class="t2">' + hoursShort(s.paidMins) + ' · обед ' + s.deductMins + ' мин' + (s.nightMins ? ' · ночь ' + hoursShort(s.nightMins) : '') + '</div></div>' +
-      '<div class="amount">' + money(s.pay) + '</div></button>';
-  }).join("");
-
-  const options = [];
-  const now = new Date();
-  for (let i = 0; i < 14; i += 1) {
-    const d = addMonths(now, -i);
-    options.push('<option value="' + monthOf(d) + '"' + (i === 1 ? " selected" : "") + '>' + monthTitle(monthOf(d)) + '</option>');
-  }
-  const cmpA = options.join("");
-  const options2 = [];
-  for (let i = 0; i < 14; i += 1) {
-    const d = addMonths(now, -i);
-    options2.push('<option value="' + monthOf(d) + '"' + (i === 0 ? " selected" : "") + '>' + monthTitle(monthOf(d)) + '</option>');
-  }
-
-  root.innerHTML = '<h1 class="page-title">Отчёт</h1>' +
-    '<div class="report-grid">' +
-    '<div>' +
-    '<div class="card" style="margin-bottom:14px">' +
-    '<div class="seg" style="margin-bottom:14px">' +
-    [["week", "Неделя"], ["month", "Месяц"], ["year", "Год"], ["all", "Всё"]].map((p) =>
-      '<button data-action="report-period" data-period="' + p[0] + '" class="' + (state.report.period === p[0] ? "active" : "") + '">' + p[1] + '</button>').join("") +
-    '</div>' +
-    '<div class="month-head" style="padding-top:0">' +
-    '<button class="nav-arrow" data-action="report-shift" data-dir="-1">' + ICON.left + '</button>' +
-    '<div class="month-title">' + rangeLabel(start, end) + '</div>' +
-    '<button class="nav-arrow" data-action="report-shift" data-dir="1">' + ICON.right + '</button>' +
-    '</div>' +
-    '<div class="hero-label">' + (state.report.period === "all" ? "Заработано всего" : "Заработано за период") + '</div>' +
-    '<div class="hero-sum" style="font-size:clamp(30px,7vw,44px)">' + moneyShort(totals.pay) + '<span class="unit">₽</span></div>' +
-    '<div class="hint" style="margin-top:6px">' + totals.count + ' ' + plural(totals.count, "смена", "смены", "смен") + ' · ' + hours(totals.paidMins) + ' оплачено</div>' +
-    '</div>' +
-    '<div class="card"><div class="tiles">' +
-    '<div class="tile"><div class="v">' + hoursShort(totals.paidMins) + '</div><div class="l">Оплачено</div></div>' +
-    '<div class="tile"><div class="v">' + hoursShort(totals.totalMins) + '</div><div class="l">На работе</div></div>' +
-    '<div class="tile"><div class="v">' + hoursShort(totals.deduct) + '</div><div class="l">Перерывы</div></div>' +
-    '<div class="tile"><div class="v">' + totals.lunches + '</div><div class="l">Обеды</div></div>' +
-    '<div class="tile"><div class="v">' + (totals.count ? money(totals.pay / totals.count) : "—") + '</div><div class="l">Средняя смена</div></div>' +
-    '<div class="tile"><div class="v">' + hoursShort(totals.nightMins) + '</div><div class="l">Ночных часов</div></div>' +
-    '</div></div>' +
-    '<div class="card" style="margin-top:14px"><h3 class="card-title">' + ICON.chart + ' ' + chartTitle + '</h3>' + chartHtml + '</div>' +
-    (cmp ? '<div style="margin-top:14px">' + cmp + '</div>' : "") +
-    '<div class="card" style="margin-top:14px"><h3 class="card-title">' + ICON.calendar + ' История смен</h3>' +
-    '<div class="list">' + (history || '<div class="empty">В этом периоде смен нет</div>') + '</div></div>' +
-    '<div class="card" style="margin-top:14px"><h3 class="card-title">' + ICON.chart + ' Сравнить два месяца</h3>' +
-    '<div class="grid-2" style="margin-bottom:12px"><label class="field"><span>Месяц A</span><select id="cmp-a">' + cmpA + '</select></label>' +
-    '<label class="field"><span>Месяц B</span><select id="cmp-b">' + options2.join("") + '</select></label></div>' +
-    '<div id="cmp-result"></div></div>' +
-    '</div>' +
-    '<div class="side">' + yearBars + '</div>' +
-    '</div>';
-
-  renderMonthCompare();
+  const {start,end} = reportRange();
+  const list = rangeShifts(start,end).sort((a,b)=>(b.date+b.start).localeCompare(a.date+a.start));
+  const stats = shiftTotals(list);
+  const tabs = [["week","Неделя"],["month","Месяц"],["year","Год"],["all","Всё время"]];
+  $("#screen-report").innerHTML = `${sectionHeader("Отчёт","report-period",tabs,state.report.period,"period")}
+  <div class="columns">
+    <section class="card">
+      ${state.report.period === "all" ? "<h2>За всё время</h2>" : periodHeader(rangeLabel(start,end),"report-shift")}
+      <div class="summary"><span class="hero-label">Заработано за смены</span>${amount(stats.pay)}</div>
+      ${row("Смены",stats.count,ICON.calendar)}${row("Оплачено",hours(stats.paidMins),ICON.clock)}
+      ${row("На работе",hours(stats.totalMins),ICON.watch)}${row("Перерывы",hours(stats.deduct),ICON.coffee)}
+      ${row("Обеды",stats.lunches,ICON.utensils)}${row("Ночные часы",hours(stats.nightMins),ICON.moon)}
+      ${row("Средняя смена",stats.count ? money(stats.pay/stats.count) : "—",ICON.wallet)}
+    </section>
+    <section class="card"><h2>История смен</h2>
+      ${list.length ? list.map(s=>shiftLine(s,true)).join("") : '<div class="empty">В этом периоде смен нет</div>'}
+    </section>
+  </div>`;
 }
-
-function renderMonthCompare() {
-  const a = $("#cmp-a");
-  const b = $("#cmp-b");
-  const out = $("#cmp-result");
-  if (!a || !b || !out || !a.value || !b.value) return;
-  const A = monthStats(a.value);
-  const B = monthStats(b.value);
-  const rows = [
-    ["Заработок", money(A.pay), money(B.pay)],
-    ["Часы", hoursShort(A.paidMins), hoursShort(B.paidMins)],
-    ["Смены", A.count, B.count],
-    ["Обеды", A.lunches, B.lunches],
-    ["Премии", A.bonus ? money(A.bonus) : "—", B.bonus ? money(B.bonus) : "—"],
-    ["Штрафы", A.fine ? money(A.fine) : "—", B.fine ? money(B.fine) : "—"],
-  ];
-  out.innerHTML = '<table class="cmp"><thead><tr><th></th><th>' + monthTitle(a.value) + '</th><th>' + monthTitle(b.value) + '</th></tr></thead><tbody>' +
-    rows.map((r) => '<tr><td>' + r[0] + '</td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join("") + '</tbody></table>';
-}
-
-/* ------------------------------------------------------------------ */
-/* render: pay                                                       */
-/* ------------------------------------------------------------------ */
 
 function renderPay() {
-  const root = $("#screen-pay");
-  if (!root) return;
-  const mk = state.pay.month;
-  const st = monthStats(mk);
-  const payments = paymentsOfMonth(mk);
-  const progress = st.earned > 0 ? clamp(st.received / st.earned, 0, 1) : 0;
-
-  const calc = '<div class="card">' +
-    '<div class="hero-label">Итого за месяц</div>' +
-    '<div class="hero-sum" style="font-size:clamp(32px,8vw,46px)">' + moneyShort(st.earned) + '<span class="unit">₽</span></div>' +
-    '<div class="rows" style="margin-top:12px">' +
-    '<div class="row"><span class="ico">' + ICON.check + '</span><span class="lbl">Получено</span><span class="val">' + money(st.received) + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.clock + '</span><span class="lbl">Разница</span><span class="val" style="color:' + (st.diff > 0 ? "var(--accent)" : "inherit") + '">' + money(st.diff) + '</span></div>' +
-    '</div>' +
-    '<div class="bar" style="margin-top:14px"><i style="width:' + Math.round(progress * 100) + '%"></i></div>' +
-    '<div class="hint" style="margin-top:6px">Получено ' + Math.round(progress * 100) + '% от начисленного</div>' +
-    '</div>' +
-    '<div class="card" style="margin-top:14px"><h3 class="card-title">Начисления</h3>' +
-    '<div class="rows">' +
-    '<div class="row"><span class="ico">' + ICON.calendar + '</span><span class="lbl">За смены</span><span class="val">' + money(st.pay) + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.gift + '</span><span class="lbl">Премия</span><span class="val">' + (st.bonus ? "+" + money(st.bonus) : "—") + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.minus + '</span><span class="lbl">Штраф</span><span class="val">' + (st.fine ? "−" + money(st.fine) : "—") + '</span></div>' +
-    '</div>' +
-    '<button class="btn block" style="margin-top:10px;color:var(--accent);background:transparent;border-color:transparent" data-action="adjust-sheet">+ Премия или штраф</button>' +
-    (st.bonus || st.fine ? '<div class="hint" style="text-align:center;margin-top:6px">' + (st.bonus ? "Премия учтена" : "Премия пока не учтена") + '</div>' : '<div class="hint" style="text-align:center;margin-top:6px">Премия пока не учтена</div>') +
-    '</div>' +
-    '<div class="card" style="margin-top:14px"><h3 class="card-title">Выплаты за месяц</h3>' +
-    '<div class="list">' + (payments.length ? payments.map((p) => '<div class="item"><div class="main"><div class="t1">' + dateTitleFull(p.date) + '</div>' +
-      '<div class="t2">' + (p.note ? esc(p.note) : "выплата") + (p.month && p.month !== String(p.date).slice(0, 7) ? " · за " + monthTitle(p.month) : "") + '</div></div>' +
-      '<div class="amount plus">+' + money(p.amount) + '</div>' +
-      '<button class="trash" data-action="del-payment" data-id="' + p.id + '" aria-label="Удалить выплату">' + ICON.trash + '</button></div>').join("")
-      : '<div class="empty">Выплат ещё нет</div>') + '</div>' +
-    '<button class="btn block" style="margin-top:12px" data-action="payment-sheet">' + ICON.plus + ' Добавить выплату</button>' +
-    '</div>';
-
-  const history = '<div class="card"><h3 class="card-title">История выплат</h3>' +
-    '<div class="list">' + (data.paydays.length ? [...data.paydays].sort((a, b) => String(b.date).localeCompare(String(a.date))).map((p) => {
-      const acc = p.month || String(p.date).slice(0, 7);
-      return '<div class="item"><div class="main"><div class="t1">' + money(p.amount) + ' · ' + (p.note ? esc(p.note) : "выплата") + '</div>' +
-        '<div class="t2">за ' + monthTitle(acc) + ' · поступило ' + dateTitleFull(p.date) + '</div></div>' +
-        '<button class="trash" data-action="del-payment" data-id="' + p.id + '" aria-label="Удалить">' + ICON.trash + '</button></div>';
-    }).join("") : '<div class="empty">Выплат ещё нет</div>') + '</div>' +
-    '<button class="btn block" style="margin-top:12px" data-action="payment-sheet">' + ICON.plus + ' Добавить выплату</button></div>';
-
-  const adjustments = data.adjustments.filter((a) => a.month === mk);
-
-  root.innerHTML = '<h1 class="page-title">Выплаты</h1>' +
-    '<div class="layout"><div>' +
-    '<div class="month-head"><button class="nav-arrow" data-action="pay-month" data-dir="-1">' + ICON.left + '</button>' +
-    '<div class="month-title">' + monthTitle(mk) + '</div>' +
-    '<button class="nav-arrow" data-action="pay-month" data-dir="1">' + ICON.right + '</button></div>' +
-    '<div class="seg" style="margin-bottom:14px">' +
-    '<button data-action="pay-view" data-view="calc" class="' + (state.pay.view === "calc" ? "active" : "") + '">Расчёт</button>' +
-    '<button data-action="pay-view" data-view="history" class="' + (state.pay.view === "history" ? "active" : "") + '">История</button></div>' +
-    (state.pay.view === "calc" ? calc : history) +
-    '</div><div class="side">' +
-    '<div class="card"><h3 class="card-title">Премии и штрафы · ' + monthTitle(mk) + '</h3>' +
-    '<div class="list">' + (adjustments.length ? adjustments.map((a) => '<div class="item"><div class="main"><div class="t1">' +
-      (a.type === "bonus" ? "Премия" : "Штраф") + '</div><div class="t2">' + (a.note ? esc(a.note) : "за " + monthTitle(a.month)) + '</div></div>' +
-      '<div class="amount ' + (a.type === "bonus" ? "plus" : "minus") + '">' + (a.type === "bonus" ? "+" : "−") + money(a.amount) + '</div>' +
-      '<button class="trash" data-action="del-adjust" data-id="' + a.id + '" aria-label="Удалить">' + ICON.trash + '</button></div>').join("")
-      : '<div class="empty">Пока ничего не добавлено</div>') + '</div></div>' +
-    '</div></div>';
+  const month = state.pay.month;
+  const st = monthStats(month);
+  const history = state.pay.view === "history";
+  const progress = st.earned>0 ? Math.round(st.received/st.earned*100) : 0;
+  const payments = (history ? [...data.paydays] : paymentsOfMonth(month)).sort((a,b)=>b.date.localeCompare(a.date));
+  const adjustments = data.adjustments.filter(a=>history || a.month===month).sort((a,b)=>b.month.localeCompare(a.month));
+  const paymentList = payments.map(p=>`<div class="item"><div class="main"><b>${dateTitleFull(p.date)}</b>
+    <small>${p.note ? esc(p.note)+" · " : ""}за ${monthTitle(p.month||p.date.slice(0,7)).toLowerCase()}</small></div>
+    <strong class="plus">+${money(p.amount)}</strong>${removeButton("del-payment",p.id,"выплату")}</div>`).join("");
+  const adjList = adjustments.map(a=>{
+    const bonus = a.type==="bonus";
+    return `<div class="item"><div class="main"><b>${bonus?"Премия":"Штраф"}</b><small>${a.note? esc(a.note)+" · " : ""}${monthTitle(a.month)}</small></div>
+    <strong class="${bonus?"plus":"minus"}">${bonus?"+":"−"}${money(a.amount)}</strong>${removeButton("del-adjust",a.id,"запись")}</div>`;
+  }).join("");
+  $("#screen-pay").innerHTML = `${sectionHeader("Выплаты","pay-view",[["calc","Расчёт"],["history","История"]],state.pay.view,"view")}
+    <div class="columns">
+      ${history?"":`<section class="card">
+        ${periodHeader(monthTitle(month),"pay-month")}
+        <div class="summary"><div class="hero-label">Итого за месяц</div>${amount(st.earned)}</div>
+        ${row("За смены",money(st.pay),ICON.calendar)}${row("Премия",st.bonus?"+"+money(st.bonus):"—",ICON.gift)}
+        ${row("Штраф",st.fine?"−"+money(st.fine):"—",ICON.minus)}
+        <div class="total">${row("Получено",money(st.received))}${row("Разница",money(st.diff))}</div>
+        ${st.earned>0?`<div class="bar"><i style="width:${Math.min(100,progress)}%"></i></div><small>Получено ${progress}% от начисленного</small>`:""}
+      </section>`}
+      <section class="card"><h2>${history?"История выплат":"Выплаты за месяц"}</h2>
+        ${paymentList||'<div class="empty">Выплат ещё нет</div>'}
+        <button class="btn primary block" data-action="payment-sheet">${ICON.plus}Добавить выплату</button>
+      </section>
+      <section class="card"><h2>Премии и штрафы</h2>
+        ${adjList||'<div class="empty">Премий и штрафов нет</div>'}
+        <button class="btn block" data-action="adjust-sheet">${ICON.plus}Премия или штраф</button>
+      </section>
+    </div>`;
 }
 
-/* ------------------------------------------------------------------ */
-/* render: profile                                                   */
-/* ------------------------------------------------------------------ */
+function setting(icon,action,label,value="") {
+  return `<button class="row click" data-action="${action}"><span class="ico">${icon}</span>
+    <span class="lbl">${label}</span><span class="val">${value}</span>${ICON.right}</button>`;
+}
 
 function renderProfile() {
-  const root = $("#screen-profile");
-  if (!root) return;
-  const name = data.settings.name || "Гость";
-  const signed = state.cloudUser;
-  const themeName = { light: "Светлая", dark: "Тёмная", system: "Как в системе" }[data.settings.theme || "system"];
-  const accentName = {
-    bk: "BK", red: "Красный", yellow: "Жёлтый", green: "Зелёный", blue: "Синий", purple: "Фиолетовый",
-  }[data.settings.accent || "bk"];
-  const night = data.settings.night;
-  const rate = currentRate();
-
-  root.innerHTML = '<h1 class="page-title">Профиль</h1>' +
-    '<div class="layout"><div>' +
-    '<div class="card"><div class="profile-head">' +
-    '<span class="avatar">' + ICON.user + '</span>' +
-    '<div style="flex:1;min-width:0"><div class="nm">' + esc(name) + '</div>' +
-    '<div class="sub">' + (signed ? esc(signed.email || "Google") : "Гостевой режим · данные в этом браузере") + '</div></div>' +
-    '<button class="icon-btn" data-action="name-sheet" aria-label="Изменить имя">' + ICON.edit + '</button>' +
-    '</div>' +
-    '<div class="btn-row" style="margin-top:14px">' +
-    (signed
-      ? '<button class="btn" data-action="cloud-sheet">' + ICON.cloud + ' Облако</button><button class="btn ghost" data-action="cloud-signout">Выйти</button>'
-      : '<button class="btn primary" style="flex:1" data-action="cloud-sheet">' + ICON.cloud + ' Подключить Google</button>') +
-    '</div>' +
-    (signed ? '<div class="hint" style="margin-top:8px">Синхронизация включена. Изменения уходят в облако автоматически.</div>' : '<div class="hint" style="margin-top:8px">Пока данные хранятся только на этом устройстве. Firebase-конфигурацию можно вставить позже — настройки и смены останутся.</div>') +
-    '</div>' +
-
-    '<div class="group-label">Расчёт</div>' +
-    '<div class="card"><div class="rows">' +
-    '<div class="row click" data-action="rate-sheet"><span class="ico">' + ICON.wallet + '</span><span class="lbl">Ставка</span><span class="val">' + rate + ' ₽/ч</span><span class="chev">' + ICON.right + '</span></div>' +
-    '<div class="row click" data-action="goal-sheet"><span class="ico">' + ICON.target + '</span><span class="lbl">Цель на месяц</span><span class="val">' + (data.settings.goal ? money(data.settings.goal) : "не задана") + '</span><span class="chev">' + ICON.right + '</span></div>' +
-    '<div class="row click" data-action="night-sheet"><span class="ico">' + ICON.moon + '</span><span class="lbl">Ночные часы</span><span class="val">' + (night.enabled ? night.percent + "%" : "выкл") + '</span><span class="chev">' + ICON.right + '</span></div>' +
-    '<div class="row click" data-action="templates-sheet"><span class="ico">' + ICON.template + '</span><span class="lbl">Шаблоны смен</span><span class="val">' + data.templates.length + '</span><span class="chev">' + ICON.right + '</span></div>' +
-    '</div></div>' +
-
-    '<div class="group-label">Данные</div>' +
-    '<div class="card"><div class="rows">' +
-    '<div class="row click" data-action="quick-sheet"><span class="ico">' + ICON.calendar + '</span><span class="lbl">Быстрое заполнение</span><span class="chev">' + ICON.right + '</span></div>' +
-    '<div class="row click" data-action="backup-sheet"><span class="ico">' + ICON.download + '</span><span class="lbl">Резервная копия</span><span class="chev">' + ICON.right + '</span></div>' +
-    '</div></div>' +
-
-    '<div class="group-label">Приложение</div>' +
-    '<div class="card"><div class="rows">' +
-    '<div class="row click" data-action="palette-sheet"><span class="ico">' + ICON.palette + '</span><span class="lbl">Оформление</span><span class="val">' + themeName + ' · ' + accentName + '</span><span class="chev">' + ICON.right + '</span></div>' +
-    '<a class="row click" href="old.html" style="text-decoration:none;color:inherit"><span class="ico">' + ICON.book + '</span><span class="lbl">Старая версия</span><span class="chev">' + ICON.right + '</span></a>' +
-    '</div></div>' +
-    '</div><div class="side">' +
-    '<div class="card"><h3 class="card-title">Всего в приложении</h3>' +
-    '<div class="tiles">' +
-    '<div class="tile"><div class="v">' + data.shifts.length + '</div><div class="l">Смен</div></div>' +
-    '<div class="tile"><div class="v">' + hoursShort(data.shifts.reduce((s, x) => s + Number(x.paidMins || 0), 0)) + '</div><div class="l">Оплачено</div></div>' +
-    '<div class="tile"><div class="v">' + moneyShort(data.shifts.reduce((s, x) => s + Number(x.pay || 0), 0)) + ' ₽</div><div class="l">Заработано</div></div>' +
-    '<div class="tile"><div class="v">' + data.paydays.length + '</div><div class="l">Выплат</div></div>' +
-    '</div>' +
-    '<div class="hint" style="margin-top:12px">BK Shift ' + VERSION + '. Данные совместимы со старым калькулятором: обе версии читают один и тот же набор смен, ставок и выплат.</div>' +
-    '</div>' +
-    '</div></div>';
+  const user = state.cloudUser;
+  const settings = data.settings;
+  const name = settings.name || user?.displayName || "Гость";
+  const night = settings.night;
+  const theme = {light:"Светлая",dark:"Тёмная",system:"Системная"}[settings.theme];
+  const totals = shiftTotals(data.shifts);
+  $("#screen-profile").innerHTML = `<div class="section-header"><h1>Профиль</h1></div>
+    <div class="columns">
+      <section class="card">
+        <button class="identity" data-action="name-sheet" aria-label="Изменить имя">
+          <span class="portrait">${name==="Гость" ? ICON.user : esc(name[0].toUpperCase())}</span>
+          <span class="main"><b>${esc(name)}</b><small>${esc(user?.email || "Данные в этом браузере")}</small></span>${ICON.edit}
+        </button>
+        ${setting(ICON.wallet,"rate-sheet","Ставка",currentRate()+" ₽/ч")}
+        ${setting(ICON.moon,"night-sheet","Ночные часы",night.enabled ? "+"+Number(night.percent)+"%" : "Выкл.")}
+        ${setting(ICON.palette,"palette-sheet","Оформление",theme)}
+      </section>
+      <section class="card"><h2>Данные</h2>
+        ${setting(ICON.download,"backup-sheet","Резервная копия")}
+        ${setting(ICON.cloud,"cloud-sheet","Облако и Google",user ? "Подключено" : "Выкл.")}
+        <a class="row click" href="old.html"><span class="ico">${ICON.book}</span><span class="lbl">Старая версия</span>${ICON.right}</a>
+      </section>
+      <section class="card"><h2>За всё время</h2>
+        ${row("Смены",totals.count)}${row("Оплачено",hours(totals.paidMins))}
+        ${row("Заработано",money(totals.pay))}${row("Выплаты",data.paydays.length)}
+      </section>
+    </div>`;
 }
 
-/* ------------------------------------------------------------------ */
-/* sheets                                                            */
-/* ------------------------------------------------------------------ */
 
+let returnFocus;
 function openSheet(inner) {
+  if (!$("#toast")._action) $("#toast").classList.remove("show");
   const sheet = $("#sheet");
+  const backdrop = $("#backdrop");
+  if (!sheet.classList.contains("open")) returnFocus = document.activeElement;
+  const app = $(".app");
+  if (app) app.inert = true;
   sheet.innerHTML = '<div class="sheet-grip"></div>' + inner;
   sheet.classList.add("open");
-  $("#backdrop").classList.add("open");
+  sheet.setAttribute("aria-hidden", "false");
+  if (backdrop) {
+    backdrop.classList.add("open");
+    backdrop.setAttribute("aria-hidden", "false");
+  }
   document.body.style.overflow = "hidden";
-  const first = sheet.querySelector("input, select, textarea");
+  sheet.focus({preventScroll:true});
+  sheet.scrollTop = 0;
+  const first = sheet.querySelector("input:not([type=hidden]), select, textarea");
   if (first && window.innerWidth > 940) {
     setTimeout(() => first.focus({ preventScroll: true }), 120);
   }
 }
 
 function closeSheet() {
-  $("#sheet").classList.remove("open");
-  $("#backdrop").classList.remove("open");
+  const sheet = $("#sheet");
+  const backdrop = $("#backdrop");
+  const app = $(".app");
+  if (app) app.inert = false;
+  if (returnFocus?.isConnected) returnFocus.focus({preventScroll:true});
+  if (sheet?.contains?.(document.activeElement)) document.activeElement.blur();
+  returnFocus = null;
+  if (sheet) {
+    sheet.classList.remove("open");
+    sheet.setAttribute("aria-hidden", "true");
+  }
+  if (backdrop) {
+    backdrop.classList.remove("open");
+    backdrop.setAttribute("aria-hidden", "true");
+  }
   document.body.style.overflow = "";
 }
 
 function sheetHead(title) {
-  return '<div class="sheet-head"><h2>' + esc(title) + '</h2>' +
+  return '<div class="sheet-head"><h2 id="dialog-title">' + esc(title) + '</h2>' +
     '<button class="close" data-action="close-sheet" aria-label="Закрыть">' + ICON.x + '</button></div>' +
     '<div class="sheet-body">';
 }
@@ -1128,7 +979,7 @@ const SHEET_END = "</div>";
 function paletteSheet() {
   const theme = data.settings.theme || "system";
   const accent = data.settings.accent || "bk";
-  const themes = [["light", "Светлая", ICON.sun], ["dark", "Тёмная", ICON.moon], ["system", "Как в системе", ICON.monitor]];
+  const themes = [["light", "Светлая", ICON.sun], ["dark", "Тёмная", ICON.moon], ["system", "Система", ICON.monitor]];
   const accents = [
     ["bk", "#ec7526", "Фирменный BK"], ["red", "#d9483f", "Красный"],
     ["yellow", "#c99015", "Жёлтый"], ["green", "#2f9463", "Зелёный"],
@@ -1144,7 +995,6 @@ function paletteSheet() {
       '<span class="lbl" style="color:inherit">' + a[2] + '</span>' +
       (accent === a[0] ? '<span class="val" style="color:var(--accent)">' + ICON.check + '</span>' : "") + '</button>').join("") +
     '</div></div>' +
-    '<div class="hint">Тема и акцент сохраняются на этом устройстве. «Как в системе» переключает светлое и тёмное оформление вместе с телефоном.</div>' +
     SHEET_END);
 }
 
@@ -1155,16 +1005,16 @@ function shiftSheet(dateKeyValue, shift) {
   const start = shift ? shift.start : "09:00";
   const end = shift ? shift.end : "18:00";
   openSheet(sheetHead(shift ? "Изменить смену" : "Новая смена") +
-    '<form data-form="shift" data-id="' + (shift ? shift.id : "") + '" class="sheet-body">' +
+    '<form data-form="shift" data-id="' + (shift ? esc(shift.id) : "") + '" class="sheet-body">' +
     '<label class="field"><span>Дата</span><input type="date" name="date" id="sf-date" value="' + date + '" required></label>' +
     '<div class="grid-2">' +
     '<label class="field"><span>Начало</span><input type="time" name="start" id="sf-start" value="' + start + '" required></label>' +
     '<label class="field"><span>Конец</span><input type="time" name="end" id="sf-end" value="' + end + '" required></label>' +
     '</div>' +
     '<div class="preview" id="sf-preview"></div>' +
-    '<div class="hint">Перерыв и обеды считаются автоматически по правилам BK: от 2 ч 15 мин — 15 минут, от 4 ч 30 мин и 8 ч 30 мин — 30 минут и один обед, от 10 ч 30 мин — 30 минут и два обеда.</div>' +
+    '<details class="hint"><summary>Как учитываются перерывы?</summary>От 2 ч 15 мин вычитается 15 минут, от 4 ч 30 мин — 30 минут и один обед. От 10 ч 30 мин вычитается 30 минут и учитываются два обеда.</details>' +
     '<button class="btn primary block" type="submit">' + ICON.check + ' ' + (shift ? "Сохранить изменения" : "Добавить смену") + '</button>' +
-    (shift ? '<button class="btn danger block" type="button" data-action="del-shift" data-id="' + shift.id + '">' + ICON.trash + ' Удалить смену</button>' : "") +
+    (shift ? '<button class="btn danger block" type="button" data-action="del-shift" data-id="' + esc(shift.id) + '">' + ICON.trash + ' Удалить смену</button>' : "") +
     '</form>' + SHEET_END);
   updateShiftPreview();
 }
@@ -1180,13 +1030,14 @@ function updateShiftPreview() {
     box.innerHTML = "";
     return;
   }
-  const rate = rateFor(date);
+  const original = shiftById(form.dataset.id);
+  const rate = original?.date === date ? original.rate : rateFor(date);
   const c = calcShift(start, end, rate, date);
   box.innerHTML =
     '<div><div class="k">На работе</div><div class="v">' + hours(c.totalMins) + '</div></div>' +
     '<div><div class="k">Перерыв</div><div class="v">' + c.deductMins + ' мин</div></div>' +
     '<div><div class="k">Оплачено</div><div class="v">' + hours(c.paidMins) + '</div></div>' +
-    '<div><div class="k">Обеды</div><div class="v">' + c.lunches + (c.lunches === 1 ? " обед" : " обеда") + '</div></div>' +
+    '<div><div class="k">Обеды</div><div class="v">' + c.lunches + ' ' + plural(c.lunches, "обед", "обеда", "обедов") + '</div></div>' +
     (c.nightMins ? '<div><div class="k">Ночные часы</div><div class="v">' + hours(c.nightMins) + ' · +' + money(c.nightPay) + '</div></div>' : "") +
     '<div><div class="k">Ставка</div><div class="v">' + rate + ' ₽/ч</div></div>' +
     '<div><div class="k">Итого</div><div class="v" style="color:var(--accent)">' + money(c.pay) + '</div></div>';
@@ -1202,7 +1053,12 @@ function saveShift(form) {
     toast("Начало и конец совпадают — проверь время");
     return;
   }
-  const rate = rateFor(date);
+  const original = shiftById(id);
+  if (!id && data.timer?.date === date && data.timer.start === start && data.timer.end === end) {
+    toast("Для этой смены уже запущен таймер");
+    return;
+  }
+  const rate = original?.date === date ? original.rate : rateFor(date);
   const calc = calcShift(start, end, rate, date);
   if (id) {
     const idx = data.shifts.findIndex((s) => s.id === id);
@@ -1223,34 +1079,14 @@ function saveShift(form) {
 /* ---------- day ---------- */
 
 function daySheet(key) {
-  state.selDate = key;
-  const list = shiftsOn(key);
-  const plans = plansOn(key);
-  const total = list.reduce((s, x) => s + Number(x.pay || 0), 0);
-  openSheet(sheetHead(dateTitleFull(key)) +
-    (list.length ? '<div class="rows">' + list.map((s) =>
-      '<button class="row click" data-action="edit-shift" data-id="' + s.id + '">' +
-      '<span class="ico">' + ICON.clock + '</span>' +
-      '<span><span style="display:block;font-weight:650;font-size:14px">' + s.start + ' — ' + s.end + '</span>' +
-      '<span class="hint">' + hoursShort(s.paidMins) + ' · обед ' + s.deductMins + ' мин</span></span>' +
-      '<span class="val">' + money(s.pay) + '</span></button>').join("") + '</div>' : '<div class="empty">Смен нет</div>') +
-    (plans.length ? '<div class="list">' + plans.map((p) =>
-      '<div class="item"><div class="main"><div class="t1">' + p.start + ' — ' + p.end + ' · план</div>' +
-      '<div class="t2">' + (p.name ? esc(p.name) : "Запланированная смена") + '</div></div>' +
-      '<button class="btn sm" data-action="start-plan" data-id="' + p.id + '">Начать</button>' +
-      '<button class="trash" data-action="del-plan" data-id="' + p.id + '">' + ICON.trash + '</button></div>').join("") + '</div>' : "") +
-    (list.length ? '<div class="sum-line"><span>Итого за день</span><strong>' + money(total) + '</strong></div>' : "") +
-    '<div class="btn-row">' +
-    '<button class="btn primary" style="flex:1" data-action="add-shift" data-date="' + key + '">' + ICON.plus + ' Добавить смену</button>' +
-    '<button class="btn" data-action="plan-sheet" data-date="' + key + '">Запланировать</button>' +
-    '</div>' + SHEET_END);
+  openSheet(sheetHead(dateTitleFull(key)) + dayContent(key) + SHEET_END);
 }
 
 /* ---------- timer ---------- */
 
 function timerNewSheet() {
   const now = new Date();
-  const start = pad(now.getHours()) + ":" + pad(Math.floor(now.getMinutes() / 5) * 5);
+  const start = pad(now.getHours()) + ":" + pad(now.getMinutes());
   const endDate = new Date(now.getTime() + 8 * 3600 * 1000);
   const end = pad(endDate.getHours()) + ":" + pad(endDate.getMinutes());
   openSheet(sheetHead("Начать смену") +
@@ -1268,33 +1104,36 @@ function timerNewSheet() {
 function timerSheet() {
   const t = data.timer;
   if (!t) return;
-  const rate = rateFor(t.date);
-  const c = calcShift(t.start, t.end, rate, t.date);
-  const now = new Date();
-  const nowTime = pad(now.getHours()) + ":" + pad(now.getMinutes());
-  const elapsed = Math.min(durationMins(t.start, t.end), Math.max(0, durationMins(t.start, nowTime)));
-  const earned = calcShift(t.start, nowTime, rate, t.date).pay;
-  openSheet(sheetHead("Смена идёт") +
+  const p = timerProgress(t);
+  const c = p.expected;
+  const statusText = p.notStarted ? "Смена начнётся в " + t.start : "Прошло " + hoursShort(p.elapsed) + " · из " + money(c.pay);
+  openSheet(sheetHead(p.notStarted ? "Ожидает начала" : "Смена идёт") +
+    '<div data-sheet-kind="timer">' +
     '<div style="text-align:center;padding:6px 0 14px">' +
     '<div class="hero-label">Заработано сейчас</div>' +
-    '<div class="hero-sum" style="font-size:40px">' + moneyShort(earned) + '<span class="unit">₽</span></div>' +
-    '<div class="hint" style="margin-top:6px">из ' + money(c.pay) + ' за смену</div>' +
+    '<div class="hero-sum" id="timer-sheet-earned" style="font-size:40px">' + moneyNum(p.earned) + '<span class="unit">₽</span></div>' +
+    '<div class="hint" id="timer-sheet-status" style="margin-top:6px">' + statusText + '</div>' +
     '</div>' +
-    '<div class="bar"><i style="width:' + Math.round((elapsed / Math.max(1, c.totalMins)) * 100) + '%"></i></div>' +
+    '<div class="bar"><i id="timer-sheet-bar" style="width:' + p.pct + '%"></i></div>' +
     '<div class="rows" style="margin-top:8px">' +
     '<div class="row"><span class="ico">' + ICON.clock + '</span><span class="lbl">Начало</span><span class="val">' + t.start + '</span></div>' +
     '<div class="row"><span class="ico">' + ICON.clock + '</span><span class="lbl">Конец по графику</span><span class="val">' + t.end + '</span></div>' +
-    '<div class="row"><span class="ico">' + ICON.wallet + '</span><span class="lbl">Ставка</span><span class="val">' + rate + ' ₽/ч</span></div>' +
+    '<div class="row"><span class="ico">' + ICON.wallet + '</span><span class="lbl">Ставка</span><span class="val">' + p.rate + ' ₽/ч</span></div>' +
     '<div class="row"><span class="ico">' + ICON.utensils + '</span><span class="lbl">Обеды</span><span class="val">' + c.lunches + '</span></div>' +
     '</div>' +
-    '<button class="btn primary block" data-action="timer-finish">' + ICON.stop + ' Завершить досрочно</button>' +
-    '<button class="btn ghost block" data-action="timer-cancel">Отменить таймер</button>' +
+    '<button class="btn primary block" style="margin-top:12px" data-action="timer-finish">' + ICON.stop + ' Завершить досрочно</button>' +
+    '<button class="btn ghost block" style="margin-top:8px" data-action="timer-cancel">Отменить таймер</button>' +
+    '</div>' +
     SHEET_END);
 }
 
 function startTimer({ date, start, end, planId }) {
   if (data.timer) {
     toast("Таймер уже запущен");
+    return;
+  }
+  if (!date || !start || !end || start === end) {
+    toast("Начало и конец совпадают — проверь время");
     return;
   }
   data.timer = { id: uid(), date, start, end, rate: rateFor(date), planId: planId || null, createdAt: new Date().toISOString() };
@@ -1305,25 +1144,31 @@ function startTimer({ date, start, end, planId }) {
 }
 
 function timerEndDate(t) {
-  const base = parseDay(t.date);
-  const [sh, sm] = String(t.start).split(":").map(Number);
-  const date = new Date(base.getFullYear(), base.getMonth(), base.getDate(), sh, sm, 0, 0);
-  return new Date(date.getTime() + durationMins(t.start, t.end) * 60000);
+  const startAt = timerStartDate(t);
+  return new Date(startAt.getTime() + durationMins(t.start, t.end) * 60000);
 }
 
 function finishTimer(endTime, auto) {
   const t = data.timer;
   if (!t) return;
   const end = endTime || t.end;
-  const rate = rateFor(t.date);
+  const stored = read(KEY.timer, null);
+  if (t.id && !storageError && stored?.id !== t.id) {
+    loadAll();
+    closeSheet();
+    renderAll();
+    return;
+  }
+  const rate = Number(t.rate) || rateFor(t.date);
   const calc = calcShift(t.start, end, rate, t.date);
-  data.shifts.push({ id: uid(), date: t.date, start: t.start, end, rate, ...calc });
+  data.shifts.push({ id: t.id || uid(), date: t.date, start: t.start, end, rate, ...calc });
   data.plans = data.plans.filter((p) => p.id !== t.planId);
   data.timer = null;
   sortShifts();
   state.selDate = t.date;
+  state.month = startOfMonth(parseDay(t.date));
   saveAll();
-  closeSheet();
+  if (!auto || $("#sheet").querySelector('[data-sheet-kind="timer"]')) closeSheet();
   renderAll();
   toast(auto ? "Смена завершена автоматически · " + money(calc.pay) : "Смена сохранена · " + money(calc.pay));
 }
@@ -1341,32 +1186,19 @@ function rateSheet() {
     '<button class="btn primary block" type="submit">' + ICON.check + ' Сохранить ставку</button>' +
     '</form>' +
     '<div class="card-title" style="margin-top:6px">История</div>' +
-    '<div class="list">' + list.map((r) => '<div class="item"><div class="main"><div class="t1">' + r.rate + ' ₽/ч</div>' +
+    '<div class="list">' + list.map((r) => '<div class="item"><div class="main"><div class="t1">' + Number(r.rate) + ' ₽/ч</div>' +
       '<div class="t2">с ' + dateTitleFull(r.date) + '</div></div>' +
-      (data.rates.length > 1 ? '<button class="trash" data-action="del-rate" data-date="' + r.date + '">' + ICON.trash + '</button>' : '') +
+      (data.rates.length > 1 ? '<button class="trash" aria-label="Удалить ставку" data-action="del-rate" data-date="' + esc(r.date) + '">' + ICON.trash + '</button>' : '') +
       '</div>').join("") + '</div>' +
     '<div class="hint">Смены уже посчитаны по ставке, которая действовала на их дату. Новая ставка применится к новым сменам.</div>' +
     SHEET_END);
 }
 
-/* ---------- goal ---------- */
-
-function goalSheet() {
-  openSheet(sheetHead("Цель на месяц") +
-    '<form data-form="goal" class="sheet-body">' +
-    '<label class="field"><span>Сумма, ₽</span><input type="number" name="goal" min="0" step="500" value="' + (data.settings.goal || "") + '" placeholder="50000"></label>' +
-    '<div class="hint">Прогресс показывается на главном экране. Ноль или пустое поле убирает цель.</div>' +
-    '<button class="btn primary block" type="submit">' + ICON.check + ' Сохранить</button>' +
-    '</form>' + SHEET_END);
-}
-
-/* ---------- night ---------- */
-
 function nightSheet() {
   const n = data.settings.night;
   openSheet(sheetHead("Ночные часы") +
     '<form data-form="night" class="sheet-body">' +
-    '<div class="row"><span class="lbl">Учитывать надбавку</span><button type="button" class="switch ' + (n.enabled ? "on" : "") + '" data-action="toggle-night" id="night-switch"></button></div>' +
+    '<div class="row"><span class="lbl">Учитывать надбавку</span><button type="button" class="switch ' + (n.enabled ? "on" : "") + '" data-action="toggle-night" role="switch" aria-label="Учитывать надбавку" aria-checked="' + !!n.enabled + '" id="night-switch"></button></div>' +
     '<input type="hidden" name="enabled" id="night-enabled" value="' + (n.enabled ? "1" : "") + '">' +
     '<div class="grid-3">' +
     '<label class="field"><span>С</span><input type="time" name="from" value="' + n.from + '"></label>' +
@@ -1378,60 +1210,6 @@ function nightSheet() {
     '<button class="btn primary block" type="submit">' + ICON.check + ' Сохранить</button>' +
     '</form>' + SHEET_END);
 }
-
-/* ---------- templates + quick fill ---------- */
-
-function templatesSheet() {
-  openSheet(sheetHead("Шаблоны смен") +
-    '<div class="list">' + (data.templates.length ? data.templates.map((t) =>
-      '<div class="item"><div class="main"><div class="t1">' + esc(t.name || "Смена") + '</div>' +
-      '<div class="t2">' + t.start + ' — ' + t.end + '</div></div>' +
-      '<button class="btn sm" data-action="quick-with" data-id="' + t.id + '">Применить</button>' +
-      '<button class="trash" data-action="del-template" data-id="' + t.id + '">' + ICON.trash + '</button></div>').join("")
-      : '<div class="empty">Шаблонов пока нет</div>') + '</div>' +
-    '<form data-form="template" class="sheet-body" style="margin-top:6px">' +
-    '<label class="field"><span>Название</span><input type="text" name="name" maxlength="24" placeholder="Дневная"></label>' +
-    '<div class="grid-2">' +
-    '<label class="field"><span>Начало</span><input type="time" name="start" value="09:00" required></label>' +
-    '<label class="field"><span>Конец</span><input type="time" name="end" value="18:00" required></label>' +
-    '</div>' +
-    '<button class="btn block" type="submit">' + ICON.plus + ' Добавить шаблон</button>' +
-    '</form>' + SHEET_END);
-}
-
-function quickSheet(preselect) {
-  if (preselect) state.quick.template = preselect;
-  const m = state.quick.month;
-  const mk = monthOf(m);
-  const first = new Date(m.getFullYear(), m.getMonth(), 1);
-  const daysInMonth = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate();
-  const shift = (first.getDay() + 6) % 7;
-  let grid = "";
-  for (let i = 0; i < shift; i += 1) grid += '<div class="cal-cell empty"></div>';
-  for (let d = 1; d <= daysInMonth; d += 1) {
-    const key = dayKey(new Date(m.getFullYear(), m.getMonth(), d));
-    const on = state.quick.dates.has(key);
-    grid += '<button type="button" class="cal-cell has' + (on ? " selected" : "") + '" data-action="quick-date" data-date="' + key + '" style="min-height:40px">' +
-      '<span class="d">' + d + '</span></button>';
-  }
-  openSheet(sheetHead("Быстрое заполнение") +
-    '<div class="field"><span>Шаблон</span><select id="quick-template">' +
-    (data.templates.length ? data.templates.map((t) =>
-      '<option value="' + t.id + '"' + (t.id === state.quick.template ? " selected" : "") + '>' + esc(t.name || "Смена") + ' · ' + t.start + '—' + t.end + '</option>').join("")
-      : '<option value="">Сначала создай шаблон</option>') + '</select></div>' +
-    '<div class="seg">' + [[ "plan", "Планы"], ["shift", "Смены"]].map((x) =>
-      '<button type="button" data-action="quick-mode" data-mode="' + x[0] + '" class="' + (state.quick.mode === x[0] ? "active" : "") + '">' + x[1] + '</button>').join("") + '</div>' +
-    '<div class="month-head"><button type="button" class="nav-arrow" data-action="quick-month" data-dir="-1">' + ICON.left + '</button>' +
-    '<div class="month-title" style="font-size:17px">' + monthTitle(mk) + '</div>' +
-    '<button type="button" class="nav-arrow" data-action="quick-month" data-dir="1">' + ICON.right + '</button></div>' +
-    '<div class="weekdays">' + WEEKDAYS.map((d) => '<span>' + d + '</span>').join("") + '</div>' +
-    '<div class="cal">' + grid + '</div>' +
-    '<div class="hint">Выбрано: ' + state.quick.dates.size + '. ' + (state.quick.mode === "plan" ? "Планы не входят в заработок — их можно запустить таймером." : "Смены сразу попадут в заработок.") + '</div>' +
-    '<button class="btn primary block" data-action="quick-apply">' + ICON.check + ' Применить</button>' +
-    SHEET_END);
-}
-
-/* ---------- backup ---------- */
 
 function backupSheet() {
   openSheet(sheetHead("Резервная копия") +
@@ -1451,6 +1229,10 @@ function backupSheet() {
 /* ---------- cloud ---------- */
 
 function cloudSheet() {
+  if (location.protocol === "file:") {
+    openSheet(sheetHead("Облако и Google") + '<div class="hint">В автономном файле данные остаются в браузере. Вход через Google требует веб-версии и настройки Firebase.</div><button class="btn" data-action="backup-sheet">Резервная копия</button>' + SHEET_END);
+    return;
+  }
   const cfg = cloud.getConfig();
   const user = state.cloudUser;
   if (!cfg) {
@@ -1505,14 +1287,12 @@ function paymentSheet() {
 }
 
 function monthOptions(selected) {
-  const out = [];
+  const set = new Set();
   const now = new Date();
-  for (let i = -12; i < 12; i += 1) {
-    const d = addMonths(now, i);
-    const mk = monthOf(d);
-    out.push('<option value="' + mk + '"' + (mk === selected ? " selected" : "") + '>' + monthTitle(mk) + '</option>');
-  }
-  return out.join("");
+  for (let i = -12; i < 12; i += 1) set.add(monthOf(addMonths(now, i)));
+  if (selected) set.add(selected);
+  return [...set].sort().map((mk) =>
+    '<option value="' + mk + '"' + (mk === selected ? " selected" : "") + '>' + monthTitle(mk) + '</option>').join("");
 }
 
 /* ---------- name / plan ---------- */
@@ -1579,6 +1359,12 @@ function handleClick(event) {
       if (fn) fn();
       break;
     }
+    case "today":
+      state.month = startOfMonth(new Date());
+      state.selDate = dayKey(new Date());
+      renderShifts();
+      if (window.innerWidth < 850) daySheet(state.selDate);
+      break;
     case "month": {
       const dir = Number(target.dataset.dir) || 0;
       state.month = addMonths(state.month, dir);
@@ -1591,22 +1377,17 @@ function handleClick(event) {
     case "day": {
       const key = target.dataset.date;
       state.selDate = key;
+      state.month = startOfMonth(parseDay(key));
       renderShifts();
-      daySheet(key);
+      if (window.innerWidth < 850) daySheet(key);
       break;
     }
     case "add-shift":
-      shiftSheet(target.dataset.date || dayKey(new Date()), null);
+      shiftSheet(target.dataset.date || (state.screen === "shifts" ? state.selDate : dayKey(new Date())), null);
       break;
     case "edit-shift": {
       const shift = shiftById(target.dataset.id);
       if (shift) shiftSheet(shift.date, shift);
-      break;
-    }
-    case "day-total": {
-      const key = target.dataset.date;
-      const total = shiftsOn(key).reduce((s, x) => s + Number(x.pay || 0), 0);
-      toast("За день: " + money(total));
       break;
     }
     case "del-shift": {
@@ -1623,6 +1404,13 @@ function handleClick(event) {
     case "start-plan": {
       const plan = data.plans.find((p) => p.id === target.dataset.id);
       if (!plan) break;
+      if (timerEndDate(plan) <= new Date()) {
+        shiftSheet(plan.date,null);
+        $("#sf-start").value = plan.start;
+        $("#sf-end").value = plan.end;
+        updateShiftPreview();
+        break;
+      }
       startTimer({ date: plan.date, start: plan.start, end: plan.end, planId: plan.id });
       break;
     }
@@ -1646,15 +1434,13 @@ function handleClick(event) {
     case "timer-finish": {
       const t = data.timer;
       if (!t) break;
-      const now = new Date();
-      const nowTime = pad(now.getHours()) + ":" + pad(now.getMinutes());
-      const elapsed = durationMins(t.start, nowTime);
-      if (durationMins(t.start, t.end) > 0 && elapsed < 1) {
-        toast("Смена ещё не началась");
+      const p = timerProgress(t);
+      if (p.notStarted || p.elapsed < 1) {
+        toast(p.notStarted ? "Смена ещё не началась" : "Прошло меньше минуты");
         break;
       }
-      const use = Math.min(elapsed, durationMins(t.start, t.end));
-      finishTimer(minutesToTime(t.start, use), false);
+      const endTime = p.elapsed >= p.totalMins ? t.end : minutesToTime(t.start, p.elapsed);
+      finishTimer(endTime, false);
       break;
     }
     case "timer-cancel":
@@ -1685,74 +1471,14 @@ function handleClick(event) {
     case "rate-sheet":
       rateSheet();
       break;
-    case "goal-sheet":
-      goalSheet();
-      break;
     case "night-sheet":
       nightSheet();
       break;
     case "toggle-night":
       target.classList.toggle("on");
+      target.setAttribute("aria-checked",target.classList.contains("on"));
       $("#night-enabled").value = target.classList.contains("on") ? "1" : "";
       break;
-    case "templates-sheet":
-      templatesSheet();
-      break;
-    case "del-template":
-      data.templates = data.templates.filter((t) => t.id !== target.dataset.id);
-      saveAll();
-      templatesSheet();
-      renderAll();
-      break;
-    case "quick-sheet":
-      quickSheet();
-      break;
-    case "quick-with":
-      quickSheet(target.dataset.id);
-      break;
-    case "quick-date": {
-      const key = target.dataset.date;
-      if (state.quick.dates.has(key)) state.quick.dates.delete(key);
-      else state.quick.dates.add(key);
-      quickSheet();
-      break;
-    }
-    case "quick-month":
-      state.quick.month = addMonths(state.quick.month, Number(target.dataset.dir) || 0);
-      quickSheet();
-      break;
-    case "quick-mode":
-      state.quick.mode = target.dataset.mode;
-      quickSheet();
-      break;
-    case "quick-apply": {
-      const select = $("#quick-template");
-      const tpl = data.templates.find((t) => t.id === (select ? select.value : ""));
-      if (!tpl) {
-        toast("Сначала создай шаблон");
-        break;
-      }
-      if (!state.quick.dates.size) {
-        toast("Выбери хотя бы одну дату");
-        break;
-      }
-      let added = 0;
-      [...state.quick.dates].sort().forEach((key) => {
-        if (state.quick.mode === "plan") {
-          data.plans.push({ id: uid(), date: key, start: tpl.start, end: tpl.end, name: tpl.name || "Смена" });
-        } else {
-          const rate = rateFor(key);
-          data.shifts.push({ id: uid(), date: key, start: tpl.start, end: tpl.end, rate, ...calcShift(tpl.start, tpl.end, rate, key) });
-        }
-        added += 1;
-      });
-      sortShifts();
-      saveAll();
-      closeSheet();
-      renderAll();
-      toast("Добавлено: " + added + (state.quick.mode === "plan" ? " план(ов)" : " смен"));
-      break;
-    }
     case "backup-sheet":
       backupSheet();
       break;
@@ -1781,7 +1507,10 @@ function handleClick(event) {
         break;
       }
       try {
-        importPayload(JSON.parse(raw));
+        const payload = JSON.parse(raw);
+        if ((data.timer || data.shifts.length || data.paydays.length || data.plans.length || data.adjustments.length) &&
+          !confirm("Импорт заменит данные. Продолжить?")) break;
+        importPayload(payload);
         closeSheet();
         renderAll();
         toast("Данные импортированы");
@@ -1807,7 +1536,12 @@ function handleClick(event) {
     }
     case "cloud-signin":
       cloud.signIn()
-        .then(() => toast("Вход выполнен"))
+        .then((u) => {
+          state.cloudUser = u;
+          renderProfile();
+          if ($("#sheet").classList.contains("open")) cloudSheet();
+          toast("Вход выполнен");
+        })
         .catch((err) => toast(err.message || "Не удалось войти"));
       break;
     case "cloud-signout":
@@ -1819,6 +1553,7 @@ function handleClick(event) {
       });
       break;
     case "cloud-pull":
+      if (!confirm("Заменить данные этого браузера копией из облака?")) break;
       cloud.pull()
         .then((payload) => {
           if (!payload) {
@@ -1832,6 +1567,7 @@ function handleClick(event) {
         .catch((err) => toast(err.message || "Ошибка синхронизации"));
       break;
     case "cloud-push":
+      if (!confirm("Заменить данные в облаке текущей копией?")) break;
       cloud.push(exportPayload())
         .then(() => toast("Данные отправлены в облако"))
         .catch((err) => toast(err.message || "Ошибка синхронизации"));
@@ -1871,19 +1607,30 @@ function handleClick(event) {
       });
       break;
     }
-    case "del-adjust":
-      data.adjustments = data.adjustments.filter((a) => a.id !== target.dataset.id);
+    case "del-adjust": {
+      const id = target.dataset.id;
+      const idx = data.adjustments.findIndex((a) => a.id === id);
+      if (idx < 0) break;
+      const [removed] = data.adjustments.splice(idx, 1);
       saveAll();
       renderAll();
-      toast("Запись удалена");
+      toast("Запись удалена", {
+        label: "Вернуть",
+        run: () => {
+          data.adjustments.splice(Math.min(idx, data.adjustments.length), 0, removed);
+          saveAll();
+          renderAll();
+        },
+      });
       break;
+    }
     case "del-rate": {
       if (data.rates.length <= 1) {
         toast("Последнюю ставку удалить нельзя");
         break;
       }
       data.rates = data.rates.filter((r) => String(r.date) !== String(target.dataset.date));
-      write(KEY.rates, data.rates);
+      saveAll();
       rateSheet();
       renderAll();
       break;
@@ -1955,6 +1702,14 @@ function handleSubmit(event) {
   if (kind === "shift") return saveShift(form);
 
   if (kind === "timer") {
+    if (form.start.value === form.end.value) {
+      toast("Начало и конец совпадают — проверь время");
+      return;
+    }
+    if (timerEndDate({date:form.date.value,start:form.start.value,end:form.end.value}) <= new Date()) {
+      toast("Эта смена уже закончилась. Добавь её вручную");
+      return;
+    }
     startTimer({ date: form.date.value, start: form.start.value, end: form.end.value, planId: null });
     return;
   }
@@ -1974,16 +1729,11 @@ function handleSubmit(event) {
     return;
   }
 
-  if (kind === "goal") {
-    data.settings.goal = Math.max(0, Number(form.goal.value) || 0);
-    saveAll();
-    closeSheet();
-    renderAll();
-    toast(data.settings.goal ? "Цель: " + money(data.settings.goal) : "Цель убрана");
-    return;
-  }
-
   if (kind === "night") {
+    if ($("#night-enabled").value && form.from.value === form.to.value) {
+      toast("Выбери разное время начала и конца ночи");
+      return;
+    }
     data.settings.night = {
       enabled: Boolean($("#night-enabled").value),
       from: form.from.value || "22:00",
@@ -1999,23 +1749,10 @@ function handleSubmit(event) {
     return;
   }
 
-  if (kind === "template") {
-    data.templates.push({
-      id: uid(),
-      name: form.name.value.trim() || "Смена",
-      start: form.start.value,
-      end: form.end.value,
-    });
-    saveAll();
-    templatesSheet();
-    renderAll();
-    toast("Шаблон добавлен");
-    return;
-  }
-
   if (kind === "adjust") {
     const amount = Number(form.amount.value);
     if (!amount) return;
+    state.pay.month = form.month.value;
     data.adjustments.push({
       id: uid(),
       month: form.month.value,
@@ -2033,6 +1770,7 @@ function handleSubmit(event) {
   if (kind === "payment") {
     const amount = Number(form.amount.value);
     if (!amount) return;
+    state.pay.month = form.month.value;
     data.paydays.push({
       id: uid(),
       date: form.date.value,
@@ -2057,6 +1795,12 @@ function handleSubmit(event) {
   }
 
   if (kind === "plan") {
+    if (form.start.value === form.end.value) {
+      toast("Начало и конец совпадают — проверь время");
+      return;
+    }
+    state.selDate = form.date.value;
+    state.month = startOfMonth(parseDay(state.selDate));
     data.plans.push({
       id: uid(),
       date: form.date.value,
@@ -2077,7 +1821,6 @@ function handleInput(event) {
 
 function handleChange(event) {
   if (event.target.closest('[data-form="shift"]')) updateShiftPreview();
-  if (event.target.id === "cmp-a" || event.target.id === "cmp-b") renderMonthCompare();
   if (event.target.id === "import-file" && event.target.files && event.target.files[0]) {
     const file = event.target.files[0];
     const reader = new FileReader();
@@ -2087,7 +1830,6 @@ function handleChange(event) {
     };
     reader.readAsText(file);
   }
-  if (event.target.id === "quick-template") state.quick.template = event.target.value;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2104,20 +1846,33 @@ function checkTimer() {
     finishTimer(t.end, true);
     return;
   }
-  renderTimerBar();
-  if (t) {
-    const rate = rateFor(t.date);
-    const now = new Date();
-    const nowTime = pad(now.getHours()) + ":" + pad(now.getMinutes());
-    const earned = calcShift(t.start, nowTime, rate, t.date).pay;
-    const slot = $("#timer-slot");
-    if (slot) {
-      const earn = slot.querySelector(".timer-earn");
-      const clock = slot.querySelector("#timer-clock");
-      const total = calcShift(t.start, t.end, rate, t.date).pay;
-      if (earn) earn.innerHTML = money(earned) + "<br><span>из " + money(total) + "</span>";
-      if (clock) clock.textContent = hoursShort(Math.min(durationMins(t.start, t.end), durationMins(t.start, nowTime))) + " · до " + t.end;
+  const p = timerProgress(t);
+  const title = p.notStarted ? "Ожидает начала" : "Смена идёт";
+  const subtitle = p.notStarted ? dateTitle(t.date) + " в " + t.start : hoursShort(p.elapsed) + " · до " + t.end;
+  const slot = $("#timer-slot");
+  if (slot) {
+    const activeBar = slot.querySelector('.timer-bar[data-action="timer-sheet"]');
+    if (activeBar) {
+      const nameEl = activeBar.querySelector("#timer-name");
+      const clockEl = activeBar.querySelector("#timer-clock");
+      const earnEl = activeBar.querySelector(".timer-earn");
+      if (nameEl) nameEl.textContent = title;
+      if (clockEl) clockEl.textContent = subtitle;
+      if (earnEl) earnEl.innerHTML = money(p.earned) + "<small>из " + money(p.expected.pay) + "</small>";
+    } else {
+      renderTimerBar();
     }
+  }
+  const sheet = $("#sheet");
+  if (sheet && sheet.classList.contains("open") && sheet.querySelector('[data-sheet-kind="timer"]')) {
+    const headTitle = sheet.querySelector(".sheet-head h2");
+    const earnedEl = sheet.querySelector("#timer-sheet-earned");
+    const statusEl = sheet.querySelector("#timer-sheet-status");
+    const barEl = sheet.querySelector("#timer-sheet-bar");
+    if (headTitle) headTitle.textContent = title;
+    if (earnedEl) earnedEl.innerHTML = moneyNum(p.earned) + '<span class="unit">₽</span>';
+    if (statusEl) statusEl.textContent = p.notStarted ? "Смена начнётся в " + t.start : "Прошло " + hoursShort(p.elapsed) + " · из " + money(p.expected.pay);
+    if (barEl) barEl.style.width = p.pct + "%";
   }
 }
 
@@ -2127,6 +1882,13 @@ function checkTimer() {
 
 function init() {
   loadAll();
+  try {
+    localStorage.setItem("bk_storage_check", "1");
+    localStorage.removeItem("bk_storage_check");
+  } catch {
+    storageError = true;
+    $("#storage-warning").hidden = false;
+  }
   applyTheme();
   const hash = String(location.hash || "").replace("#", "");
   let requested = hash;
@@ -2151,11 +1913,39 @@ function init() {
   if (backdrop) backdrop.addEventListener("click", closeSheet);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeSheet();
+    if (e.key === "Tab" && $("#sheet").classList.contains("open")) {
+      const fields = [...$("#sheet").querySelectorAll('button, input:not([type=hidden]), summary, select, textarea')];
+      const first = fields[0], last = fields[fields.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === $("#sheet"))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
+  window.addEventListener("storage", (e) => {
+    if (e.key !== KEY.timer || e.storageArea !== localStorage) return;
+    if (e.newValue === e.oldValue) return;
+    loadAll();
+    if ($("#sheet").querySelector('[data-sheet-kind="timer"]')) closeSheet();
+    renderAll();
+  });
+  window.addEventListener("hashchange", () => {
+    const target = String(location.hash || "").replace("#", "");
+    if (["shifts", "report", "pay", "profile"].includes(target) && target !== state.screen) {
+      go(target);
+    }
   });
 
   initSwipe();
+  initSheetDrag();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkTimer();
+  });
 
-  cloud.init({
+  if (location.protocol !== "file:") cloud.init({
     onAuth: (user) => {
       state.cloudUser = user;
       renderProfile();
@@ -2172,28 +1962,58 @@ function init() {
   tickHandle = setInterval(checkTimer, 1000);
   checkTimer();
 
-  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+  if ("serviceWorker" in navigator && location.protocol !== "file:" && window.isSecureContext) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
   }
+}
+
+function initSheetDrag() {
+  const panel = $("#sheet");
+  let startY;
+  panel.addEventListener("pointerdown", (event) => {
+    if (window.innerWidth >= 850 || !event.target.closest(".sheet-grip,.sheet-head") || event.target.closest("button")) return;
+    startY = event.clientY;
+    panel.setPointerCapture(event.pointerId);
+  });
+  panel.addEventListener("pointermove", (event) => {
+    if (startY === undefined) return;
+    panel.style.transition = "none";
+    panel.style.transform = "translate(-50%, " + Math.max(0,event.clientY - startY) + "px)";
+  });
+  const reset = (event) => {
+    if (startY === undefined) return;
+    panel.style.transition = "";
+    panel.style.transform = "";
+    if (event.type === "pointerup" && event.clientY - startY > 75) closeSheet();
+    startY = undefined;
+  };
+  panel.addEventListener("pointerup", reset);
+  panel.addEventListener("pointercancel", reset);
 }
 
 function initSwipe() {
   let startX = 0;
   let startY = 0;
+  let active = false;
   document.addEventListener("touchstart", (e) => {
     const cal = e.target.closest("#cal");
-    if (!cal) return;
+    if (!cal || !e.touches || !e.touches.length) return;
+    active = true;
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
   }, { passive: true });
+  document.addEventListener("touchcancel", () => { active = false; }, { passive: true });
   document.addEventListener("touchend", (e) => {
-    const cal = e.target.closest("#cal");
-    if (!cal || !startX) return;
+    if (!active || !e.changedTouches || !e.changedTouches.length) return;
+    active = false;
     const dx = e.changedTouches[0].clientX - startX;
     const dy = e.changedTouches[0].clientY - startY;
-    startX = 0;
     if (Math.abs(dx) < 60 || Math.abs(dy) > Math.abs(dx)) return;
-    state.month = addMonths(state.month, dx < 0 ? 1 : -1);
+    const dir = dx < 0 ? 1 : -1;
+    state.month = addMonths(state.month, dir);
+    state.selDate = dir > 0
+      ? dayKey(new Date(state.month.getFullYear(), state.month.getMonth(), 1))
+      : dayKey(new Date(state.month.getFullYear(), state.month.getMonth() + 1, 0));
     renderShifts();
   }, { passive: true });
 }
@@ -2211,7 +2031,9 @@ export {
   monthStats,
   startTimer,
   finishTimer,
+  timerStartDate,
   timerEndDate,
+  timerProgress,
   renderAll,
   renderShifts,
   renderPay,

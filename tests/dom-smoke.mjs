@@ -79,6 +79,9 @@ function check(name, fn) {
 check("load", () => {
   app.loadAll();
   app.state.month = new Date(2026, 11, 1);
+  app.state.pay.month = "2026-12";
+  app.state.report.anchor = app.state.month;
+  app.state.selDate = day(1);
   assert.equal(app.data.shifts.length, 3);
 });
 
@@ -120,15 +123,17 @@ check("month stats", () => {
 check("render shifts", () => {
   app.renderShifts();
   const html = elements.get("#screen-shifts").innerHTML;
-  assert.ok(html.includes("Итоги месяца"), "нет итогов");
-  assert.ok(html.includes("Цель на месяц") || html.includes("До цели"), "нет цели");
+  assert.ok(html.includes("Заработано за месяц"), "нет итогов");
+  assert.doesNotMatch(html, /Цель на месяц|До цели|goal-sheet/);
+  assert.match(elements.get("#timer-slot").innerHTML,/Таймер смены/);
   assert.ok(html.includes("cal-cell has"), "нет календарных ячеек");
 });
 
 check("render report", () => {
   app.renderReport();
   const html = elements.get("#screen-report").innerHTML;
-  assert.ok(html.includes("Накопление заработка"), "нет графика");
+  assert.doesNotMatch(html, /Накопление заработка|Сравнить два месяца|cmp-a|chart/);
+  assert.match(html,/Средняя смена/);
   assert.ok(html.includes("История смен"), "нет истории");
 });
 
@@ -143,6 +148,7 @@ check("render pay", () => {
 check("render profile", () => {
   app.renderProfile();
   const html = elements.get("#screen-profile").innerHTML;
+  assert.doesNotMatch(html, /Шаблон|Быстрое заполнение|Цель на месяц/);
   assert.ok(html.includes("Ставка"), "нет ставки");
   assert.ok(html.includes("old.html"), "нет ссылки на старую версию");
 });
@@ -183,4 +189,61 @@ check("adjustments per month", () => {
   assert.equal(st.earned, st.pay + 2000 - 500);
   const other = app.monthStats("2026-11");
   assert.equal(other.bonus, 0);
+});
+
+check("timer waits for planned start and uses saved rate", () => {
+  const timer = { date: day(19), start:"22:00", end:"02:00", rate:300 };
+  const waiting = app.timerProgress(timer, new Date(2026,11,19,21,59));
+  assert.equal(waiting.notStarted,true);
+  assert.equal(waiting.earned,0);
+  const mid = app.timerProgress(timer, new Date(2026,11,20,0,0));
+  assert.equal(mid.earned,720);
+  assert.equal(mid.pct,50);
+  assert.equal(mid.elapsed,120);
+  const late = app.timerProgress(timer, new Date(2026,11,20,2,35));
+  assert.equal(late.pct,100);
+  assert.equal(late.earned,late.expected.pay);
+});
+
+check("import applies rates and settings before shifts", () => {
+  app.importPayload({shifts:[{date:day(4),start:"21:00",end:"23:00"}],
+    rates:[{date:day(7),rate:340},{date:day(1),rate:260}],
+    settings:{night:{enabled:true,from:"22:00",to:"06:00",percent:50}},
+    templates:[{name:"Старая",start:"10:00",end:"16:00"}]});
+  assert.equal(app.data.shifts[0].pay,650);
+  assert.equal(app.data.shifts[0].rate,260);
+  assert.equal(app.exportPayload().templates[0].name,"Старая");
+});
+
+check("bad import is rejected before mutation", () => {
+  const saved = JSON.stringify(app.data);
+  assert.throws(()=>app.importPayload({shifts:[{date:"2026-02-31", start:"10:00",end:"12:00"}],settings:{theme:"light"}}));
+  assert.throws(()=>app.importPayload({paydays:[{date:day(1),amount:"invalid"}]}));
+  assert.equal(JSON.stringify(app.data),saved);
+});
+
+check("legacy backup, paid breaks and overnight shifts", () => {
+  app.importPayload({shifts:[{date:day(1),start:"10:00",end:"14:30",rate:240}],
+    rates:[{date:day(1),rate:300}],paydays:[{date:day(4),amount:800}]});
+  assert.equal(app.data.shifts[0].pay,960);
+  assert.equal(app.monthStats("2026-12").received,800);
+  for (const [end,deduct,lunches] of [
+    ["12:14",0,0],["12:15",15,0],["14:29",15,0],["14:30",30,1],
+    ["18:30",30,1],["20:29",30,1],["20:30",30,2]
+  ]) {
+    const shift=app.calcShift("10:00",end,240,day(3));
+    assert.deepEqual([shift.deductMins,shift.lunches],[deduct,lunches]);
+  }
+});
+
+check("timer survives reload without duplicating a shift", () => {
+  app.startTimer({date:day(28),start:"22:00",end:"06:00"});
+  const before = app.exportPayload();
+  app.data.timer=null;
+  app.loadAll();
+  assert.equal(app.data.timer.id,before.timer.id);
+  const count=app.data.shifts.length;
+  app.finishTimer("06:00",true);
+  app.finishTimer("06:00",true);
+  assert.equal(app.data.shifts.length,count+1);
 });

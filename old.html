@@ -277,6 +277,7 @@ const DAYS_RU = ['Вс','Пн','Вт','Ср','Чт','Пт','Сб'];
 const MONTHS_RU = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
 
 // Загрузка данных
+const escapeText = text => String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 let shifts = JSON.parse(localStorage.getItem('bk_shifts') || '[]');
 let rates = JSON.parse(localStorage.getItem('bk_rates') || '[{"date":"2020-01-01","rate":240}]');
 let paydays = JSON.parse(localStorage.getItem('bk_paydays') || '[]');
@@ -660,7 +661,7 @@ function renderMonth() {
     monthPaydays.forEach((p,i) => {
       const d = new Date(p.date);
       html += `<div class="compare-row">
-        <span class="clbl">${d.toLocaleDateString('ru',{day:'numeric',month:'short'})}${p.note ? ' · '+p.note : ''}</span>
+        <span class="clbl">${d.toLocaleDateString('ru',{day:'numeric',month:'short'})}${p.note ? ' · '+escapeText(p.note) : ''}</span>
         <span class="cval blue">${p.amount.toLocaleString('ru')} ₽</span>
       </div>`;
     });
@@ -746,7 +747,7 @@ function renderSettings() {
     return `<div class="payday-item">
       <div>
         <div class="pd-date">${d.toLocaleDateString('ru',{day:'numeric',month:'long',year:'numeric'})}</div>
-        ${p.note ? `<div class="pd-note">${p.note}</div>` : ''}
+        ${p.note ? `<div class="pd-note">${escapeText(p.note)}</div>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <div class="pd-amount">${p.amount.toLocaleString('ru')} ₽</div>

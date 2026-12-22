@@ -1,11 +1,16 @@
-const CACHE = "bk-shift-v3";
+const PREFIX = "bk-shift-" + self.registration.scope + "-";
+const CACHE = PREFIX + "v5";
 const SHELL = [
   "./",
   "index.html",
+  "old.html",
   "assets/styles.css",
   "assets/js/app.js",
   "assets/js/cloud.js",
   "assets/icon.svg",
+  "assets/valley.svg",
+  "assets/icon-192.png",
+  "assets/icon-512.png",
   "manifest.webmanifest",
 ];
 
@@ -15,7 +20,7 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -23,14 +28,16 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
-  if (new URL(req.url).origin !== self.location.origin) return;
+  if (!req.url.startsWith(self.registration.scope)) return;
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((cache) => cache.put("index.html", copy));
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((cache) => cache.put(req, copy));
+        }
         return res;
-      }).catch(() => caches.match("index.html")),
+      }).catch(() => caches.match(req).then((hit) => hit || caches.match("index.html"))),
     );
     return;
   }

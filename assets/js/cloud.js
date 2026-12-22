@@ -21,15 +21,42 @@ function parseConfig(raw) {
   let json;
   try {
     json = JSON.parse(text);
-  } catch (err) {
-    throw new Error("это не JSON");
+  } catch {
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start === -1 || end <= start) throw new Error("это не JSON");
+    const body = text.slice(start, end + 1)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:\\])\/\/.*$/gm, "$1")
+      .replace(/([{,]\s*)([a-zA-Z0-9_$]+)\s*:/g, '$1"$2":')
+      .replace(/:\s*'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, val) => ': "' + val.replace(/\\'/g, "'").replace(/"/g, '\\"') + '"')
+      .replace(/,\s*([}\]])/g, "$1");
+    try {
+      json = JSON.parse(body);
+    } catch {
+      throw new Error("это не JSON");
+    }
   }
-  const merged = json.firebaseConfig && typeof json.firebaseConfig === "object"
+  const merged = json && json.firebaseConfig && typeof json.firebaseConfig === "object"
     ? json.firebaseConfig
     : json;
   if (!merged || typeof merged !== "object") throw new Error("пустой объект");
   if (!merged.apiKey || !merged.projectId) throw new Error("нужны apiKey и projectId");
   return merged;
+}
+
+async function resetApp() {
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  const prevApp = app;
+  ready = null;
+  app = null;
+  auth = null;
+  db = null;
+  user = null;
+  if (prevApp && sdk && sdk.deleteApp) {
+    try { await sdk.deleteApp(prevApp); } catch {}
+  }
 }
 
 export function getConfig() {
@@ -46,18 +73,14 @@ export function setConfig(raw) {
   const parsed = parseConfig(raw);
   localStorage.setItem(CFG_KEY, JSON.stringify(parsed));
   cfg = parsed;
-  ready = null;
-  app = null;
-  auth = null;
-  db = null;
-  user = null;
-  ensure().catch(() => {});
+  resetApp().then(() => ensure().catch(() => {}));
 }
 
 export function clearConfig() {
   localStorage.removeItem(CFG_KEY);
   cfg = null;
-  ready = null;
+  resetApp();
+  if (onAuthCb) onAuthCb(null);
 }
 
 async function loadSdk() {
@@ -78,7 +101,22 @@ async function ensure() {
   ready = (async () => {
     const s = await loadSdk();
     const existing = s.getApps ? s.getApps() : [];
-    app = existing.length ? existing[0] : s.initializeApp(config);
+    if (existing.length) {
+      const current = existing[0];
+      const opts = current.options || {};
+      if (opts.apiKey !== config.apiKey || opts.projectId !== config.projectId) {
+        if (s.deleteApp) {
+          for (const item of existing) {
+            try { await s.deleteApp(item); } catch {}
+          }
+        }
+        app = s.initializeApp(config);
+      } else {
+        app = current;
+      }
+    } else {
+      app = s.initializeApp(config);
+    }
     auth = s.getAuth(app);
     db = s.getFirestore(app);
     s.onAuthStateChanged(auth, (u) => {
@@ -114,6 +152,8 @@ export async function signIn() {
 }
 
 export async function signOut() {
+  clearTimeout(pushTimer);
+  pushTimer = null;
   if (!auth) {
     user = null;
     if (onAuthCb) onAuthCb(null);
@@ -150,10 +190,10 @@ export async function push(payload) {
   return true;
 }
 
-export function schedulePush(payload) {
+export function schedulePush(payload, onError) {
   if (!user || !auth) return;
   clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
-    push(payload).catch(() => {});
+    push(payload).catch((err) => onError?.(err));
   }, 1600);
 }
