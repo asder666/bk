@@ -1,5 +1,6 @@
 /* BK Shift — учёт смен, зарплаты и выплат */
 import * as cloud from "./cloud.js";
+import * as motion from "./motion.js";
 
 const KEY = {
   shifts: "bk_shifts",
@@ -13,7 +14,7 @@ const KEY = {
   timer: "bk_timer",
 };
 
-const VERSION = "3.0";
+const VERSION = "3.1";
 const MONTHS = [
   "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
   "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
@@ -609,13 +610,14 @@ function go(screen) {
     history.replaceState(null, "", "#" + screen);
   }
   renderNav();
+  motion.syncTabs();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
 
 function amount(value) {
   const num = moneyNum(value);
-  return `<div class="hero-sum${num.length > 7 ? " long" : ""}">${num}<span class="unit">₽</span></div>`;
+  return `<div class="hero-sum${num.length > 7 ? " long" : ""}" role="group" aria-label="${num} ₽"><span aria-hidden="true" data-rubles="${Math.round(value)}">${num}</span><span class="unit" aria-hidden="true">₽</span></div>`;
 }
 
 function periodHeader(title, action, today = false) {
@@ -635,21 +637,20 @@ function renderShifts() {
   const weekDay = WEEKDAYS_FULL[parseDay(date).getDay()];
   const shifts = st.count + " " + plural(st.count,"смена","смены","смен");
   const lunches = st.lunches + " " + plural(st.lunches,"обед","обеда","обедов");
-  root.innerHTML = `
-    <section class="earning">
+  const previous = root.querySelector("[data-rubles]");
+  const totals = `
       <div class="hero-label">Заработано за месяц</div>
       ${amount(st.pay)}
       <div class="metrics">
         <span>${ICON.calendar}${shifts}</span>
         <span>${ICON.clock}${hours(st.paidMins)}</span>
         <span>${ICON.utensils}${lunches}</span>
-      </div>
-    </section>
-    <div class="workspace">
+      </div>`;
+  const workspace = `
       <section class="card calendar">
         ${periodHeader(monthTitle(month), "month", true)}
         <div class="week">${WEEKDAYS.map(x=>`<div>${x}</div>`).join("")}</div>
-        ${calendarHtml(state.month)}
+        <div class="month-pages">${calendarHtml(state.month)}</div>
         ${st.count || st.planned ? `<div class="legend">
           <span>Прошлая смена <b>${st.count?money(st.lastPay):"—"}</b></span>
           <span>По плану <b>${st.planned?money(st.planned):"—"}</b></span>
@@ -659,12 +660,39 @@ function renderShifts() {
       <section class="card day-panel">
         <div class="date-heading"><h2>${dateTitle(date)}</h2><span>${weekDay}</span></div>
         ${dayContent(date)}
-      </section>
-    </div>`;
+      </section>`;
+  // Leave the SVG mounted so changing a date never resets the sky.
+  const summary = root.querySelector(".earning-content");
+  if (summary) {
+    summary.innerHTML = totals;
+    root.querySelector(".workspace").innerHTML = workspace;
+  } else {
+    root.innerHTML = `<section class="earning" data-phase="${motion.lightAt(new Date()).phase}">
+      <div class="scenery" aria-hidden="true"></div>
+      <div class="earning-content">${totals}</div>
+    </section>
+    <div class="workspace">${workspace}</div>`;
+  }
+  motion.updateTotal(root, previous, moneyNum);
   renderTimerBar();
 }
 
-function calendarHtml(monthDate) {
+function monthSelection(dir) {
+  const month = addMonths(state.month, dir);
+  return {month, date:dayKey(dir > 0 ? month : addDays(addMonths(month,1),-1))};
+}
+
+function changeMonth(dir, offset = 0) {
+  const old = $("#cal");
+  const height = old.parentElement.offsetHeight;
+  const {month, date} = monthSelection(dir);
+  state.month = month;
+  state.selDate = date;
+  renderShifts();
+  motion.revealMonth(old, dir, offset, height);
+}
+
+function calendarHtml(monthDate, selected = state.selDate) {
   const first = startOfWeek(startOfMonth(monthDate));
   const end = addMonths(monthDate, 1);
   const days = Math.round((end-first)/86400000);
@@ -677,12 +705,12 @@ function calendarHtml(monthDate) {
     const st = shiftTotals(shiftsOn(key));
     const plans = plansOn(key);
     const classes = ["cal-cell", st.count && "has", plans.length && "planned", out && "out",
-      key === today && "today", key === state.selDate && "selected"].filter(Boolean).join(" ");
+      key === today && "today", key === selected && "selected"].filter(Boolean).join(" ");
     const paid = st.count ? st.paidMins : plans.reduce((sum,p)=>sum+calcShift(p.start,p.end,rateFor(key),key).paidMins,0);
     const detail = st.count ? money(st.pay) : "План";
     const info = st.count || plans.length;
     const label = dateTitleFull(key) + (info ? `, ${hours(paid)}, ${detail}` : "");
-    html += `<button class="${classes}" data-action="day" data-date="${key}" aria-label="${label}" aria-pressed="${key===state.selDate}" ${key===today?'aria-current="date"':""}>
+    html += `<button class="${classes}" data-action="day" data-date="${key}" aria-label="${label}" aria-pressed="${key===selected}" ${key===today?'aria-current="date"':""}>
       <span class="d">${date.getDate()}</span>
       ${info ? `<span class="cal-time">${hoursTick(paid)}</span><span class="cal-sum${detail.length > 7?" wide":""}">${detail}</span>` : ""}
     </button>`;
@@ -690,12 +718,20 @@ function calendarHtml(monthDate) {
   return `<div class="cal" id="cal">${html}</div>`;
 }
 
+function swipeRow(action, id, label, content) {
+  return `<div class="swipe-row">${content}
+    <button class="swipe-delete" disabled aria-label="Удалить ${label}" data-action="${action}" data-id="${esc(id)}">
+      ${ICON.trash}Удалить
+    </button>
+  </div>`;
+}
+
 function shiftLine(s, history = false) {
   const time = `${s.start} – ${s.end}`;
-  return `<button class="item" data-action="edit-shift" data-id="${esc(s.id)}">
+  return swipeRow("del-shift", s.id, "смену", `<button class="item" data-action="edit-shift" data-id="${esc(s.id)}">
     <span class="main"><b>${history ? dateTitleFull(s.date) : time}</b>
     <small>${history ? time + " · " : ""}${hours(s.paidMins)} · ${history ? (s.nightMins ? "ночью " + hours(s.nightMins) : "перерыв " + s.deductMins + " мин") : s.rate + " ₽/ч"}</small></span>
-    <strong>${money(s.pay)}</strong>${ICON.right}</button>`;
+    <strong>${money(s.pay)}</strong>${ICON.right}</button>`);
 }
 
 function dayContent(key) {
@@ -836,7 +872,9 @@ function renderReport() {
   const list = rangeShifts(start,end).sort((a,b)=>(b.date+b.start).localeCompare(a.date+a.start));
   const stats = shiftTotals(list);
   const tabs = [["week","Неделя"],["month","Месяц"],["year","Год"],["all","Всё время"]];
-  $("#screen-report").innerHTML = `${sectionHeader("Отчёт","report-period",tabs,state.report.period,"period")}
+  const root = $("#screen-report");
+  const previous = root.querySelector("[data-rubles]");
+  root.innerHTML = `${sectionHeader("Отчёт","report-period",tabs,state.report.period,"period")}
   <div class="columns">
     <section class="card">
       ${state.report.period === "all" ? "<h2>За всё время</h2>" : periodHeader(rangeLabel(start,end),"report-shift")}
@@ -850,6 +888,7 @@ function renderReport() {
       ${list.length ? list.map(s=>shiftLine(s,true)).join("") : '<div class="empty">В этом периоде смен нет</div>'}
     </section>
   </div>`;
+  motion.updateTotal(root, previous, moneyNum);
 }
 
 function paymentDifference(diff) {
@@ -867,15 +906,17 @@ function renderPay() {
   const progress = st.earned>0 ? Math.round(st.received/st.earned*100) : 0;
   const payments = (history ? [...data.paydays] : paymentsOfMonth(month)).sort((a,b)=>b.date.localeCompare(a.date));
   const adjustments = data.adjustments.filter(a=>history || a.month===month).sort((a,b)=>b.month.localeCompare(a.month));
-  const paymentList = payments.map(p=>`<div class="item"><div class="main"><b>${dateTitleFull(p.date)}</b>
+  const paymentList = payments.map(p=>swipeRow("del-payment", p.id, "выплату", `<div class="item"><div class="main"><b>${dateTitleFull(p.date)}</b>
     <small>${p.note ? esc(p.note)+" · " : ""}за ${monthTitle(p.month||p.date.slice(0,7)).toLowerCase()}</small></div>
-    <strong class="plus">+${money(p.amount)}</strong>${removeButton("del-payment",p.id,"выплату")}</div>`).join("");
+    <strong class="plus">+${money(p.amount)}</strong>${removeButton("del-payment",p.id,"выплату")}</div>`)).join("");
   const adjList = adjustments.map(a=>{
     const bonus = a.type==="bonus";
-    return `<div class="item"><div class="main"><b>${bonus?"Премия":"Штраф"}</b><small>${a.note? esc(a.note)+" · " : ""}${monthTitle(a.month)}</small></div>
-    <strong class="${bonus?"plus":"minus"}">${bonus?"+":"−"}${money(a.amount)}</strong>${removeButton("del-adjust",a.id,"запись")}</div>`;
+    return swipeRow("del-adjust", a.id, bonus ? "премию" : "штраф", `<div class="item"><div class="main"><b>${bonus?"Премия":"Штраф"}</b><small>${a.note? esc(a.note)+" · " : ""}${monthTitle(a.month)}</small></div>
+    <strong class="${bonus?"plus":"minus"}">${bonus?"+":"−"}${money(a.amount)}</strong>${removeButton("del-adjust",a.id,"запись")}</div>`);
   }).join("");
-  $("#screen-pay").innerHTML = `${sectionHeader("Выплаты","pay-view",[["calc","Расчёт"],["history","История"]],state.pay.view,"view")}
+  const root = $("#screen-pay");
+  const previous = root.querySelector("[data-rubles]");
+  root.innerHTML = `${sectionHeader("Выплаты","pay-view",[["calc","Расчёт"],["history","История"]],state.pay.view,"view")}
     <div class="columns">
       ${history?"":`<section class="card">
         ${periodHeader(monthTitle(month),"pay-month")}
@@ -894,6 +935,7 @@ function renderPay() {
         <button class="btn block" data-action="adjust-sheet">${ICON.plus}Премия или штраф</button>
       </section>
     </div>`;
+  motion.updateTotal(root, previous, moneyNum);
 }
 
 function setting(icon,action,label,value="") {
@@ -958,6 +1000,7 @@ function openSheet(inner) {
 
 function closeSheet() {
   const sheet = $("#sheet");
+  motion.dismissRow(null, sheet);
   const backdrop = $("#backdrop");
   const app = $(".app");
   if (app) app.inert = false;
@@ -1372,22 +1415,18 @@ function handleClick(event) {
       state.month = startOfMonth(new Date());
       state.selDate = dayKey(new Date());
       renderShifts();
+      motion.selectDate();
       if (window.innerWidth < 850) daySheet(state.selDate);
       break;
-    case "month": {
-      const dir = Number(target.dataset.dir) || 0;
-      state.month = addMonths(state.month, dir);
-      state.selDate = dir > 0
-        ? dayKey(new Date(state.month.getFullYear(), state.month.getMonth(), 1))
-        : dayKey(new Date(state.month.getFullYear(), state.month.getMonth() + 1, 0));
-      renderShifts();
+    case "month":
+      changeMonth(Number(target.dataset.dir));
       break;
-    }
     case "day": {
       const key = target.dataset.date;
       state.selDate = key;
       state.month = startOfMonth(parseDay(key));
       renderShifts();
+      motion.selectDate();
       if (window.innerWidth < 850) daySheet(key);
       break;
     }
@@ -1468,14 +1507,14 @@ function handleClick(event) {
       applyTheme();
       saveAll();
       paletteSheet();
-      renderAll();
+      renderProfile();
       break;
     case "set-accent":
       data.settings.accent = target.dataset.accent;
       applyTheme();
       saveAll();
       paletteSheet();
-      renderAll();
+      renderProfile();
       break;
     case "rate-sheet":
       rateSheet();
@@ -1921,7 +1960,7 @@ function init() {
   const backdrop = $("#backdrop");
   if (backdrop) backdrop.addEventListener("click", closeSheet);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeSheet();
+    if (e.key === "Escape" && !motion.dismissRow()) closeSheet();
     if (e.key === "Tab" && $("#sheet").classList.contains("open")) {
       const fields = [...$("#sheet").querySelectorAll('button, input:not([type=hidden]), summary, select, textarea')];
       const first = fields[0], last = fields[fields.length - 1];
@@ -1948,8 +1987,14 @@ function init() {
     }
   });
 
-  initSwipe();
-  initSheetDrag();
+  motion.init({
+    changeMonth,
+    preview: dir => {
+      const {month, date} = monthSelection(dir);
+      return calendarHtml(month, date);
+    },
+    closeSheet,
+  });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) checkTimer();
   });
@@ -1974,57 +2019,6 @@ function init() {
   if ("serviceWorker" in navigator && location.protocol !== "file:" && window.isSecureContext) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
   }
-}
-
-function initSheetDrag() {
-  const panel = $("#sheet");
-  let startY;
-  panel.addEventListener("pointerdown", (event) => {
-    if (window.innerWidth >= 850 || !event.target.closest(".sheet-grip,.sheet-head") || event.target.closest("button")) return;
-    startY = event.clientY;
-    panel.setPointerCapture(event.pointerId);
-  });
-  panel.addEventListener("pointermove", (event) => {
-    if (startY === undefined) return;
-    panel.style.transition = "none";
-    panel.style.transform = "translate(-50%, " + Math.max(0,event.clientY - startY) + "px)";
-  });
-  const reset = (event) => {
-    if (startY === undefined) return;
-    panel.style.transition = "";
-    panel.style.transform = "";
-    if (event.type === "pointerup" && event.clientY - startY > 75) closeSheet();
-    startY = undefined;
-  };
-  panel.addEventListener("pointerup", reset);
-  panel.addEventListener("pointercancel", reset);
-}
-
-function initSwipe() {
-  let startX = 0;
-  let startY = 0;
-  let active = false;
-  document.addEventListener("touchstart", (e) => {
-    const cal = e.target.closest("#cal");
-    if (!cal || !e.touches || !e.touches.length) return;
-    active = true;
-    startX = e.touches[0].clientX;
-    startY = e.touches[0].clientY;
-  }, { passive: true });
-  document.addEventListener("touchcancel", () => { active = false; }, { passive: true });
-  document.addEventListener("touchend", (e) => {
-    if (!active || !e.changedTouches || !e.changedTouches.length) return;
-    active = false;
-    const dx = e.changedTouches[0].clientX - startX;
-    const dy = e.changedTouches[0].clientY - startY;
-    if (Math.abs(dx) < 60 || Math.abs(dy) > Math.abs(dx)) return;
-    const dir = dx < 0 ? 1 : -1;
-    state.month = addMonths(state.month, dir);
-    state.selDate = dir > 0
-      ? dayKey(new Date(state.month.getFullYear(), state.month.getMonth(), 1))
-      : dayKey(new Date(state.month.getFullYear(), state.month.getMonth() + 1, 0));
-    renderShifts();
-  }, { passive: true });
 }
 
 if (document.readyState === "loading") {

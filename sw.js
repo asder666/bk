@@ -1,11 +1,12 @@
 const PREFIX = "bk-shift-" + self.registration.scope + "-";
-const CACHE = PREFIX + "v5";
+const CACHE = PREFIX + "v6";
 const SHELL = [
   "./",
   "index.html",
   "old.html",
   "assets/styles.css",
   "assets/js/app.js",
+  "assets/js/motion.js",
   "assets/js/cloud.js",
   "assets/icon.svg",
   "assets/valley.svg",
@@ -15,7 +16,9 @@ const SHELL = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+  // Refresh the complete shell together, including new module dependencies.
+  const files = SHELL.map(path => new Request(new URL(path, self.registration.scope), {cache: "reload"}));
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(files)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
