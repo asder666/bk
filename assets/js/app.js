@@ -479,14 +479,15 @@ function monthStats(mk) {
   const fine = adjustments.filter((a) => a.type === "fine").reduce((s, a) => s + Number(a.amount || 0), 0);
   const received = paymentsOfMonth(mk).reduce((s, p) => s + Number(p.amount || 0), 0);
   const planned = plannedPay(plansOfMonth(mk));
+  const earned = t.pay + bonus - fine;
   return {
     ...t,
     lastPay: last ? Number(last.pay) || 0 : 0,
     bonus,
     fine,
-    earned: t.pay + bonus - fine,
+    earned,
     received,
-    diff: t.pay + bonus - fine - received,
+    diff: received - earned,
     planned,
     hasAdjust: adjustments.length > 0,
     avg: t.count ? Math.round(t.pay / t.count) : 0,
@@ -851,6 +852,14 @@ function renderReport() {
   </div>`;
 }
 
+function paymentDifference(diff) {
+  const rubles = Math.round(diff);
+  if (!rubles) return money(0);
+  const sign = rubles > 0 ? "+" : "−";
+  const color = rubles > 0 ? "plus" : "minus";
+  return `<span class="${color}">${sign}${money(Math.abs(rubles))}</span>`;
+}
+
 function renderPay() {
   const month = state.pay.month;
   const st = monthStats(month);
@@ -873,7 +882,7 @@ function renderPay() {
         <div class="summary"><div class="hero-label">Итого за месяц</div>${amount(st.earned)}</div>
         ${row("За смены",money(st.pay),ICON.calendar)}${row("Премия",st.bonus?"+"+money(st.bonus):"—",ICON.gift)}
         ${row("Штраф",st.fine?"−"+money(st.fine):"—",ICON.minus)}
-        <div class="total">${row("Получено",money(st.received))}${row("Разница",money(st.diff))}</div>
+        <div class="total">${row("Получено",money(st.received))}${row("Разница",paymentDifference(st.diff))}</div>
         ${st.earned>0?`<div class="bar"><i style="width:${Math.min(100,progress)}%"></i></div><small>Получено ${progress}% от начисленного</small>`:""}
       </section>`}
       <section class="card"><h2>${history?"История выплат":"Выплаты за месяц"}</h2>
